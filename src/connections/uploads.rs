@@ -223,10 +223,10 @@ mod tests {
         queue.push(queued(b'a', 1));
         queue.push(queued(b'a', 2));
         queue.push(queued(b'a', 3));
-        for peer in [b'b', b'c', b'd', b'e'] {
+        for &peer in b"bcde" {
             queue.push(queued(peer, 0));
         }
-        for peer in [b'a', b'b', b'c', b'd'] {
+        for &peer in b"abcd" {
             assert_eq!(queue.pop().unwrap().peer, peer_id(peer));
         }
         assert!(queue.pop().is_none(), "global active limit must hold");
@@ -314,13 +314,13 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (sender, handle) = scheduler();
             let mut finishes = Vec::new();
-            for peer in [b'a', b'b', b'c', b'd'] {
+            for &peer in b"abcd" {
                 let (job, started, finish) = job();
                 sender.send(peer_id(peer), job).await.unwrap();
                 started.await.unwrap();
                 finishes.push(finish);
             }
-            for peer in [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h'] {
+            for &peer in b"abcdefgh" {
                 for _ in 0..MAX_QUEUED_UPLOADS_PER_PEER {
                     let (job, _, _) = job();
                     sender.send(peer_id(peer), job).await.unwrap();
