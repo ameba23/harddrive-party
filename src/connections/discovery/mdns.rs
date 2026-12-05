@@ -212,12 +212,12 @@ mod tests {
         let alice_socket_address = SocketAddr::new(local_ip, 1234);
         let bob_socket_address = SocketAddr::new(local_ip, 5678);
         let alice_announce = AnnounceAddress::new(
-            "BubblingBeaver".to_string(),
+            harddrive_party_shared::PeerId::new([1; 32]),
             PeerConnectionDetails::NoNat("127.0.0.1:1234".parse().unwrap()),
             None,
         );
         let bob_announce = AnnounceAddress::new(
-            "AngryAadvark".to_string(),
+            harddrive_party_shared::PeerId::new([2; 32]),
             PeerConnectionDetails::NoNat("127.0.0.1:1234".parse().unwrap()),
             None,
         );
@@ -247,7 +247,7 @@ mod tests {
         // pathway (e.g. a hostname conflict suppressing one peer's records)
         // would prevent Alice from ever seeing Bob.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !alice_known.has(&bob_announce.name) {
+        while !alice_known.has(&bob_announce.public_key) {
             if tokio::time::Instant::now() >= deadline {
                 panic!("Alice did not learn of Bob via mDNS within timeout");
             }
@@ -259,7 +259,7 @@ mod tests {
     fn parses_ipv6_service_info() {
         let socket_address: SocketAddr = "[fd00::1]:1234".parse().unwrap();
         let announce = AnnounceAddress::new(
-            "AngryAadvark".to_string(),
+            harddrive_party_shared::PeerId::new([2; 32]),
             PeerConnectionDetails::NoNat("127.0.0.1:1234".parse().unwrap()),
             Some(PeerConnectionDetails::NoNat(socket_address)),
         );
@@ -278,7 +278,7 @@ mod tests {
         let their_v4: SocketAddr = "192.168.0.2:1234".parse().unwrap();
         let their_v6: SocketAddr = "[fd00::2]:1234".parse().unwrap();
         let announce = AnnounceAddress::new(
-            "BubblingBeaver".to_string(),
+            harddrive_party_shared::PeerId::new([1; 32]),
             PeerConnectionDetails::NoNat(their_v4),
             None,
         );
@@ -302,7 +302,7 @@ mod tests {
         use if_addrs::{IfAddr, IfOperStatus, Ifv6Addr, Interface};
         let socket_address: SocketAddr = "[fe80::1]:1234".parse().unwrap();
         let announce = AnnounceAddress::new(
-            "BubblingBeaver".to_string(),
+            harddrive_party_shared::PeerId::new([1; 32]),
             PeerConnectionDetails::NoNat("192.168.0.1:3000".parse().unwrap()),
             Some(PeerConnectionDetails::NoNat(socket_address)),
         );

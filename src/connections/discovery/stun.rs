@@ -175,11 +175,7 @@ fn is_globally_reachable_ipv6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
 
     // Documentation prefix 2001:db8::/32
-    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return false;
-    }
-
-    true
+    !(segments[0] == 0x2001 && segments[1] == 0x0db8)
 }
 
 #[cfg(test)]

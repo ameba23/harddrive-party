@@ -4,7 +4,7 @@ use crate::{
     ui_messages::{FilesQuery, UiDownloadRequest, UploadInfo},
     AppContext, PeerPath,
 };
-use harddrive_party_shared::wire_messages::IndexQuery;
+use harddrive_party_shared::{ui_messages::PeerInfo, wire_messages::IndexQuery};
 use leptos::{
     either::{Either, EitherOf4, EitherOf6},
     prelude::*,
@@ -17,8 +17,8 @@ use thaw::*;
 pub struct File {
     /// Path of file
     pub name: String,
-    /// Name of peer who holds this file
-    pub peer_name: String,
+    /// Canonical identity of the peer who holds this file.
+    pub peer: PeerInfo,
     /// Size, if known
     pub size: Option<u64>,
     pub is_dir: Option<bool>,
@@ -28,10 +28,10 @@ pub struct File {
 }
 
 impl File {
-    pub fn from_entry(entry: Entry, peer_name: String) -> Self {
+    pub fn from_entry(entry: Entry, peer: PeerInfo) -> Self {
         Self {
             name: entry.name,
-            peer_name,
+            peer,
             size: Some(entry.size),
             is_dir: Some(entry.is_dir),
             is_expanded: RwSignal::new(false),
@@ -42,12 +42,12 @@ impl File {
 
     pub fn from_downloading_file(
         name: String,
-        peer_name: String,
+        peer: PeerInfo,
         download_status: DownloadStatus,
     ) -> Self {
         Self {
             name,
-            peer_name,
+            peer,
             size: None,
             is_dir: Some(false),
             is_expanded: RwSignal::new(false),
@@ -61,7 +61,7 @@ impl From<UploadInfo> for File {
     fn from(upload: UploadInfo) -> Self {
         Self {
             name: upload.path,
-            peer_name: upload.peer_name,
+            peer: upload.peer,
             size: Some(upload.total_size),
             is_dir: Some(false),
             is_expanded: RwSignal::new(false),
@@ -90,39 +90,44 @@ pub enum FileDisplayContext {
 pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl IntoView {
     let app_context = use_context::<AppContext>().unwrap();
     let (file_name, _set_file_name) = signal(file.name);
-    let peer_name = file.peer_name.clone();
-    let peer_name_for_uploader = file.peer_name.clone();
+    let peer_for_uploader = file.peer.clone();
 
     let app_context_1 = app_context.clone();
-    let download_request = move |_| {
-        app_context_1.download(PeerPath {
-            path: file_name.get().to_string(),
-            peer_name: peer_name.clone(),
-        });
-    };
+    let peer_for_download = file.peer.clone();
+
+    let is_dir = file.is_dir == Some(true);
 
     // Only display download button if we dont have it requested, and it is not our share
     let download_button = move || {
-        if file.download_status.get_untracked() == DownloadStatus::Nothing
+        if file.download_status.get() == DownloadStatus::Nothing
             && !is_shared
-            && file.request.get_untracked() == None
+            && file.request.get().is_none()
             && context != FileDisplayContext::Transfer
         {
+            let app_ctx = app_context_1.clone();
+            let peer = peer_for_download.clone();
             Either::Left(view! {
                 <span title="Download">
                     <Button
                         icon=icondata::FiDownload
-                        on:click=download_request
+                        on:click=move |event: leptos::ev::MouseEvent| {
+                            event.stop_propagation();
+                            app_ctx
+                                .download(PeerPath {
+                                    path: file_name.get().to_string(),
+                                    peer: peer.clone(),
+                                });
+                        }
                         size=ButtonSize::Small
                     />
                 </span>
             })
         } else {
-            Either::Right(view! {})
+            Either::Right(())
         }
     };
 
-    let peer_name = file.peer_name.clone();
+    let peer = file.peer.clone();
     let expand_dir = move |_| {
         if file.is_dir.unwrap_or_default() {
             if file.is_expanded.get() {
@@ -138,8 +143,10 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                 if is_shared {
                     app_context.shares_query(query);
                 } else {
-                    let peer_name = Some(peer_name.clone());
-                    app_context.files(FilesQuery { query, peer_name });
+                    app_context.files(FilesQuery {
+                        query,
+                        peer_id: Some(peer.id),
+                    });
                 }
 
                 // Issue here is that if this is repeatedly clicked before file is loaded we lose
@@ -153,7 +160,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
         let full_path = file_name.get();
         let uploader_label = match context {
             FileDisplayContext::Transfer => match file.download_status.get() {
-                DownloadStatus::Uploading { .. } => Some(peer_name_for_uploader.clone()),
+                DownloadStatus::Uploading { .. } => Some(peer_for_uploader.name.clone()),
                 _ => None,
             },
             _ => None,
@@ -168,7 +175,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
             }
 
             Some(false) => EitherOf4::C(view! { <Icon icon=icondata::AiFileOutlined /> }),
-            None => EitherOf4::D(view! {}),
+            None => EitherOf4::D(()),
         };
         let (display_name, indentation) = match full_path.rsplit_once('/') {
             Some((path, name)) => {
@@ -194,20 +201,19 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                     }
                     None => view! { <span></span> }.into_any(),
                 }} {indentation} {icon} " "
-                <span class="text-sm font-medium" title=display_name.clone()>
+                <span class:font-medium=is_dir title=display_name.clone()>
                     {display_name.clone()}
                 </span>
             </pre>
         }
     };
 
-    let is_dir = file.is_dir == Some(true);
-
     view! {
         <TableRow
             class:file-row--downloaded=move || {
                 !is_dir && matches!(file.download_status.get(), DownloadStatus::Downloaded(_))
             }
+            class:file-row--directory=move || is_dir
             on:click=expand_dir
         >
             <TableCell>{file_name_and_indentation}</TableCell>
@@ -219,7 +225,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                             None => "-".to_string(),
                         }}
                     </span>
-                    {download_button()}
+                    {move || download_button()}
                 </div>
                 <div class="file-meta-status">
                     {move || {
@@ -227,24 +233,28 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                             DownloadStatus::Nothing => EitherOf6::A(view! { <span></span> }),
                             DownloadStatus::Downloaded(_) => {
                                 if is_dir {
-                                    EitherOf6::B(view! { <span>"Downloaded"</span> })
+                                    EitherOf6::B(
+                                        view! { <span class="status-pill status-pill--complete">"Downloaded"</span> },
+                                    )
                                 } else {
                                     let file_path = file_name.get();
                                     EitherOf6::C(
                                         view! {
-                                            "Downloaded"
+                                            <span class="status-pill status-pill--complete">"Downloaded"</span>
                                             <Preview file_path=&file_path shared=is_shared />
                                         },
                                     )
                                 }
                             }
                             DownloadStatus::Requested(_) => {
-                                EitherOf6::D(view! { <span>"Requested"</span> })
+                                EitherOf6::D(
+                                    view! { <span class="status-pill status-pill--pending">"Requested"</span> },
+                                )
                             }
                             DownloadStatus::Downloading { bytes_read, .. } => {
                                 EitherOf6::E(
                                     view! {
-                                        <span>
+                                        <span class="transfer-state">
                                             <DownloadingFile bytes_read size=file.size />
                                         </span>
                                     },
@@ -253,7 +263,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                             DownloadStatus::Uploading { bytes_read, total_size, speed } => {
                                 EitherOf6::F(
                                     view! {
-                                        <span>
+                                        <span class="transfer-state">
                                             <UploadingFile bytes_read total_size speed />
                                         </span>
                                     },
@@ -261,19 +271,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                             }
                         }
                     }}
-                    {move || {
-                        if is_shared {
-                            view! {
-                                // view! { <span><Preview file_path=&file_name.get() shared=true /></span> }
-                                <span></span>
-                            }
-                        } else {
-                            view! {
-                                // view! { <span><Preview file_path=&file_name.get() shared=true /></span> }
-                                <span></span>
-                            }
-                        }
-                    }}
+                    <span></span>
                 </div>
             </TableCell>
         </TableRow>
@@ -433,12 +431,14 @@ fn Preview<'a>(file_path: &'a str, shared: bool) -> impl IntoView {
         Some(location) => {
             let protocol = location.protocol().unwrap_or("http:".to_string());
             let host = location.host().unwrap_or("localhost:3030".to_string());
-            let escaped_path = urlencoding::encode(&file_path);
+            let escaped_path = urlencoding::encode(file_path);
             Either::Left(view! {
                 <span>
                     <a
                         href=format!("{}//{}/{}/{}", protocol, host, sub_path, escaped_path)
                         target="_blank"
+                        rel="noopener noreferrer"
+                        on:click=move |event| event.stop_propagation()
                     >
                         <Button size=ButtonSize::Small>"View"</Button>
                     </a>

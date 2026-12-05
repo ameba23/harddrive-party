@@ -1,4 +1,5 @@
 use crate::{display_bytes, AppContext, PeerPath};
+use harddrive_party_shared::ui_messages::PeerInfo;
 use leptos::prelude::*;
 use leptos_router::hooks::{use_location, use_navigate};
 use std::collections::HashSet;
@@ -6,19 +7,23 @@ use thaw::*;
 
 #[component]
 pub fn HdpHeader(
-    peers: ReadSignal<HashSet<String>>,
-    own_name: ReadSignal<Option<String>>,
+    peers: ReadSignal<HashSet<PeerInfo>>,
+    own_peer: ReadSignal<Option<PeerInfo>>,
 ) -> impl IntoView {
     let location = use_location();
-    let selected_value = location.pathname;
-    let selected_value = RwSignal::new(selected_value.get_untracked());
+    let pathname = location.pathname;
+    let selected_value = RwSignal::new(pathname.get_untracked());
+
+    Effect::new(move || {
+        selected_value.set(pathname.get());
+    });
 
     let files = use_context::<AppContext>().unwrap().get_files;
 
-    let shared_files_size = move || match own_name.get() {
+    let shared_files_size = move || match own_peer.get() {
         Some(me) => {
             match files.get().get(&PeerPath {
-                peer_name: me,
+                peer: me,
                 path: "".to_string(),
             }) {
                 Some(file) => display_bytes(file.size.unwrap_or_default()),
@@ -35,14 +40,11 @@ pub fn HdpHeader(
 
     view! {
         <LayoutHeader class="hdp-header">
-            <Flex>
-                <img
-                    class="hover-invert"
-                    src="hdd.png"
-                    alt="hard drive"
-                    width="60"
-                    title="harddrive-party"
-                />
+            <Flex class="header-shell">
+                <div class="brand-lockup" title="harddrive-party">
+                    <img class="hover-invert" src="hdd.png" alt="" width="54" />
+                    <span class="brand-title">"harddrive party"</span>
+                </div>
                 <TabList class="tab-list" selected_value>
                     <Flex>
                         <Tab

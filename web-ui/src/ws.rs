@@ -39,7 +39,7 @@ impl WebsocketService {
 
         loop {
             debug!("Connecting to ws {}", url);
-            match WebSocket::open(&url.to_string()) {
+            match WebSocket::open(url.as_ref()) {
                 Ok(ws) => {
                     set_error_message.update(|errors| {
                         errors.remove(&AppError::WsConnection);
