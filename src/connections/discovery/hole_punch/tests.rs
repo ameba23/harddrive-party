@@ -10,6 +10,110 @@ use std::{
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(10);
+const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const PROBE_ATTEMPTS: usize = 10;
+
+// UDP probes are not retransmitted by QUIC. Bound each attempt (including the
+// send task), and tolerate duplicate delivery when an earlier attempt was late.
+async fn probe_with_retry(
+    sender: &UdpSend,
+    receiver: &mut UdpReceive,
+    packet: OutgoingHolepunchPacket,
+    expected_from: SocketAddr,
+    retry_interval: Duration,
+    attempts: usize,
+) -> Result<usize, HolePunchError> {
+    for attempt in 1..=attempts {
+        let received = timeout(retry_interval, async {
+            send_holepunch_packet(sender, packet.clone()).await?;
+            receiver.recv().await.map_err(HolePunchError::from)
+        })
+        .await;
+        match received {
+            Ok(result) => {
+                let received = result?;
+                assert_eq!(received.data, packet.data);
+                assert_eq!(received.from, expected_from);
+                return Ok(attempt);
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(HolePunchError::MaxAttempts)
+}
+
+#[tokio::test]
+async fn probe_retries_a_dropped_datagram() {
+    timeout(DEADLINE, async {
+        let (sender, mut outgoing) = mpsc::channel::<OutgoingHolepunchRequest>(1);
+        let (incoming, mut receiver) = broadcast::channel(16);
+        let from = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
+        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 2000));
+        let responder = tokio::spawn(async move {
+            let mut sent = 0;
+            while let Some(request) = outgoing.recv().await {
+                sent += 1;
+                assert_eq!(request.packet.dest, destination);
+                let _ = request.result_tx.send(Ok(()));
+                if sent > 1 {
+                    incoming
+                        .send(IncomingHolepunchPacket {
+                            data: request.packet.data,
+                            from,
+                        })
+                        .unwrap();
+                }
+            }
+            sent
+        });
+        let attempts = probe_with_retry(
+            &sender,
+            &mut receiver,
+            OutgoingHolepunchPacket::new_init(destination),
+            from,
+            PROBE_RETRY_INTERVAL,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!((2..=3).contains(&attempts));
+        drop(sender);
+        assert_eq!(responder.await.unwrap(), attempts);
+    })
+    .await
+    .expect("probe retry test timed out");
+}
+
+#[tokio::test]
+async fn probe_stops_after_bounded_attempts_when_all_datagrams_are_dropped() {
+    timeout(DEADLINE, async {
+        let (sender, mut outgoing) = mpsc::channel::<OutgoingHolepunchRequest>(1);
+        let (_incoming, mut receiver) = broadcast::channel(16);
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
+        let responder = tokio::spawn(async move {
+            let mut sent = 0;
+            while let Some(request) = outgoing.recv().await {
+                sent += 1;
+                let _ = request.result_tx.send(Ok(()));
+            }
+            sent
+        });
+        let result = probe_with_retry(
+            &sender,
+            &mut receiver,
+            OutgoingHolepunchPacket::new_init(address),
+            address,
+            Duration::from_millis(10),
+            3,
+        )
+        .await;
+        assert!(matches!(result, Err(HolePunchError::MaxAttempts)));
+        drop(sender);
+        assert_eq!(responder.await.unwrap(), 3);
+    })
+    .await
+    .expect("probe exhaustion test timed out");
+}
 
 #[test]
 fn holepunch_inspection_respects_datagram_boundaries_and_preserves_input() {
@@ -292,32 +396,34 @@ impl QuicPair {
         let mut server_packets = self.server_puncher.udp_recv_tx.subscribe();
         let client_address = self.client_socket.local_addr().unwrap();
         let server_address = self.server_socket.local_addr().unwrap();
-        for _ in 0..8 {
-            send_holepunch_packet(
+        for round in 1..=8 {
+            probe_with_retry(
                 &self.client_puncher.udp_send,
+                &mut server_packets,
                 OutgoingHolepunchPacket::new_init(server_address),
+                client_address,
+                PROBE_RETRY_INTERVAL,
+                PROBE_ATTEMPTS,
             )
             .await
-            .unwrap();
-            let init = server_packets.recv().await.unwrap();
-            assert_eq!(init.data, INIT_PUNCH);
-            assert_eq!(init.from, client_address);
-            send_holepunch_packet(
+            .unwrap_or_else(|error| panic!("client-to-server probe round {round} failed: {error}"));
+            probe_with_retry(
                 &self.server_puncher.udp_send,
+                &mut client_packets,
                 OutgoingHolepunchPacket::new_ack(client_address),
+                server_address,
+                PROBE_RETRY_INTERVAL,
+                PROBE_ATTEMPTS,
             )
             .await
-            .unwrap();
-            let ack = client_packets.recv().await.unwrap();
-            assert_eq!(ack.data, ACK_PUNCH);
-            assert_eq!(ack.from, server_address);
+            .unwrap_or_else(|error| panic!("server-to-client probe round {round} failed: {error}"));
         }
     }
 
     async fn check_mtu(&self) {
-        for (connection, socket) in [
-            (&self.client, &self.client_socket),
-            (&self.server, &self.server_socket),
+        for (side, connection, socket) in [
+            ("client", &self.client, &self.client_socket),
+            ("server", &self.server, &self.server_socket),
         ] {
             if socket.may_fragment() {
                 assert_eq!(connection.stats().path.sent_plpmtud_probes, 0);
@@ -333,19 +439,27 @@ impl QuicPair {
                 }
             })
             .await
-            .expect("MTU discovery must probe beyond the initial 1200 bytes");
+            .unwrap_or_else(|_| panic!("{side} MTU discovery timed out: {:?}", connection.stats()));
         }
     }
 }
 
 async fn quic_transfer_with_holepunch(ip: IpAddr, offload: bool) {
-    timeout(DEADLINE, async {
-        let pair = QuicPair::new(ip, offload).await;
-        tokio::join!(pair.transfer(), pair.punch());
-        pair.check_mtu().await;
-    })
-    .await
-    .unwrap();
+    let pair = timeout(DEADLINE, QuicPair::new(ip, offload))
+        .await
+        .unwrap_or_else(|_| panic!("QUIC setup timed out (ip={ip}, offload={offload})"));
+    let transfer = async {
+        timeout(DEADLINE, pair.transfer()).await.unwrap_or_else(|_| {
+            panic!("QUIC bulk transfer timed out (ip={ip}, offload={offload}): client={:?}, server={:?}", pair.client.stats(), pair.server.stats())
+        });
+    };
+    let probes = async {
+        timeout(DEADLINE, pair.punch()).await.unwrap_or_else(|_| {
+            panic!("hole-punch probes timed out (ip={ip}, offload={offload}): client={:?}, server={:?}", pair.client.stats(), pair.server.stats())
+        });
+    };
+    tokio::join!(transfer, probes);
+    pair.check_mtu().await;
 }
 
 #[tokio::test]
