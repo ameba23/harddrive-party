@@ -1,5 +1,6 @@
 //! Bounded upload admission and FIFO, round-robin scheduling between peers.
 
+use harddrive_party_shared::PeerId;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Display,
@@ -17,7 +18,7 @@ const MAX_QUEUED_UPLOADS_PER_PEER: usize = 8;
 
 struct Admission {
     global: Arc<Semaphore>,
-    peers: Mutex<HashMap<String, Weak<Semaphore>>>,
+    peers: Mutex<HashMap<PeerId, Weak<Semaphore>>>,
 }
 
 pub(super) struct UploadSender<T> {
@@ -35,7 +36,7 @@ impl<T> Clone for UploadSender<T> {
 }
 
 impl<T> UploadSender<T> {
-    pub(super) async fn send(&self, peer: String, item: T) -> Result<(), ()> {
+    pub(super) async fn send(&self, peer: PeerId, item: T) -> Result<(), ()> {
         let per_peer = {
             let mut peers = self.admission.peers.lock().unwrap();
             peers.retain(|_, semaphore| semaphore.strong_count() > 0);
@@ -43,7 +44,7 @@ impl<T> UploadSender<T> {
                 Some(semaphore) => semaphore,
                 None => {
                     let semaphore = Arc::new(Semaphore::new(MAX_QUEUED_UPLOADS_PER_PEER));
-                    peers.insert(peer.clone(), Arc::downgrade(&semaphore));
+                    peers.insert(peer, Arc::downgrade(&semaphore));
                     semaphore
                 }
             }
@@ -75,16 +76,16 @@ impl<T> UploadSender<T> {
 }
 
 struct Queued<T> {
-    peer: String,
+    peer: PeerId,
     item: T,
     // Held across both the channel and scheduler queue; released on dispatch/drop.
     _permits: [OwnedSemaphorePermit; 2],
 }
 
 struct FairQueue<T> {
-    pending: HashMap<String, VecDeque<Queued<T>>>,
-    ready: VecDeque<String>,
-    active: HashSet<String>,
+    pending: HashMap<PeerId, VecDeque<Queued<T>>>,
+    ready: VecDeque<PeerId>,
+    active: HashSet<PeerId>,
 }
 
 impl<T> FairQueue<T> {
@@ -97,8 +98,8 @@ impl<T> FairQueue<T> {
     }
 
     fn push(&mut self, request: Queued<T>) {
-        let peer = request.peer.clone();
-        let queue = self.pending.entry(peer.clone()).or_default();
+        let peer = request.peer;
+        let queue = self.pending.entry(peer).or_default();
         if queue.is_empty() && !self.active.contains(&peer) {
             self.ready.push_back(peer);
         }
@@ -119,10 +120,10 @@ impl<T> FairQueue<T> {
         Some(request)
     }
 
-    fn completed(&mut self, peer: &str) {
+    fn completed(&mut self, peer: &PeerId) {
         self.active.remove(peer);
         if self.pending.contains_key(peer) {
-            self.ready.push_back(peer.to_owned());
+            self.ready.push_back(*peer);
         }
     }
 }
@@ -146,7 +147,7 @@ where
     let handle = tokio::spawn(async move {
         let mut queue = FairQueue::new();
         let mut tasks = JoinSet::new();
-        let mut task_peers: HashMap<Id, String> = HashMap::new();
+        let mut task_peers: HashMap<Id, PeerId> = HashMap::new();
         let mut accepting = true;
         loop {
             // Consider all admitted peers before assigning the next free slots.
@@ -201,9 +202,13 @@ mod tests {
     use futures::FutureExt;
     use tokio::sync::oneshot;
 
-    fn queued(peer: &str, item: usize) -> Queued<usize> {
+    fn peer_id(label: u8) -> PeerId {
+        PeerId::new([label; PeerId::LENGTH])
+    }
+
+    fn queued(peer: u8, item: usize) -> Queued<usize> {
         Queued {
-            peer: peer.into(),
+            peer: peer_id(peer),
             item,
             _permits: [
                 Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
@@ -215,25 +220,29 @@ mod tests {
     #[test]
     fn fifo_round_robin_and_active_limits() {
         let mut queue = FairQueue::new();
-        queue.push(queued("a", 1));
-        queue.push(queued("a", 2));
-        queue.push(queued("a", 3));
-        for peer in ["b", "c", "d", "e"] {
+        queue.push(queued(b'a', 1));
+        queue.push(queued(b'a', 2));
+        queue.push(queued(b'a', 3));
+        for peer in [b'b', b'c', b'd', b'e'] {
             queue.push(queued(peer, 0));
         }
-        for peer in ["a", "b", "c", "d"] {
-            assert_eq!(queue.pop().unwrap().peer, peer);
+        for peer in [b'a', b'b', b'c', b'd'] {
+            assert_eq!(queue.pop().unwrap().peer, peer_id(peer));
         }
         assert!(queue.pop().is_none(), "global active limit must hold");
-        queue.completed("a");
-        assert_eq!(queue.pop().unwrap().peer, "e", "waiting peer goes first");
-        queue.completed("b");
+        queue.completed(&peer_id(b'a'));
+        assert_eq!(
+            queue.pop().unwrap().peer,
+            peer_id(b'e'),
+            "waiting peer goes first"
+        );
+        queue.completed(&peer_id(b'b'));
         let next = queue.pop().unwrap();
-        assert_eq!((next.peer.as_str(), next.item), ("a", 2));
+        assert_eq!((next.peer, next.item), (peer_id(b'a'), 2));
         assert!(queue.pop().is_none());
-        queue.completed("c");
+        queue.completed(&peer_id(b'c'));
         assert!(queue.pop().is_none(), "a cannot have two active uploads");
-        queue.completed("a");
+        queue.completed(&peer_id(b'a'));
         assert_eq!(queue.pop().unwrap().item, 3);
     }
 
@@ -275,20 +284,20 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (sender, handle) = scheduler();
             let (first, started, finish) = job();
-            sender.send("a".into(), first).await.unwrap();
+            sender.send(peer_id(b'a'), first).await.unwrap();
             started.await.unwrap();
             let (mut second, mut second_started, second_finish) = job();
             second.panic = true;
-            sender.send("a".into(), second).await.unwrap();
+            sender.send(peer_id(b'a'), second).await.unwrap();
             let (third, third_started, third_finish) = job();
-            sender.send("b".into(), third).await.unwrap();
+            sender.send(peer_id(b'b'), third).await.unwrap();
             third_started.await.unwrap();
             assert!((&mut second_started).now_or_never().is_none());
             third_finish.send(Ok(())).unwrap();
             finish.send(Err("simulated read error")).unwrap();
             second_started.await.unwrap();
             let (fourth, fourth_started, fourth_finish) = job();
-            sender.send("a".into(), fourth).await.unwrap();
+            sender.send(peer_id(b'a'), fourth).await.unwrap();
             second_finish.send(Ok(())).unwrap();
             fourth_started.await.unwrap();
             // Closing submission still drains admitted work.
@@ -305,25 +314,25 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (sender, handle) = scheduler();
             let mut finishes = Vec::new();
-            for peer in ["a", "b", "c", "d"] {
+            for peer in [b'a', b'b', b'c', b'd'] {
                 let (job, started, finish) = job();
-                sender.send(peer.into(), job).await.unwrap();
+                sender.send(peer_id(peer), job).await.unwrap();
                 started.await.unwrap();
                 finishes.push(finish);
             }
-            for peer in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            for peer in [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h'] {
                 for _ in 0..MAX_QUEUED_UPLOADS_PER_PEER {
                     let (job, _, _) = job();
-                    sender.send(peer.into(), job).await.unwrap();
+                    sender.send(peer_id(peer), job).await.unwrap();
                 }
             }
             assert_eq!(sender.admission.global.available_permits(), 0);
             let (extra, _, _) = job();
-            let mut blocked = Box::pin(sender.send("a".into(), extra));
+            let mut blocked = Box::pin(sender.send(peer_id(b'a'), extra));
             assert!(blocked.as_mut().now_or_never().is_none());
             drop(blocked);
             let (extra, _, _) = job();
-            let mut blocked = Box::pin(sender.send("new".into(), extra));
+            let mut blocked = Box::pin(sender.send(peer_id(b'n'), extra));
             assert!(blocked.as_mut().now_or_never().is_none());
             drop(blocked);
             // Abandoning global admission also releases its peer reservation.
@@ -332,14 +341,14 @@ mod tests {
                 .peers
                 .lock()
                 .unwrap()
-                .get("new")
+                .get(&peer_id(b'n'))
                 .unwrap()
                 .upgrade()
                 .is_none());
             finishes.remove(0).send(Ok(())).unwrap();
             // Waiting admission resumes as soon as a queued request is dispatched.
             let (extra, _, _) = job();
-            sender.send("new".into(), extra).await.unwrap();
+            sender.send(peer_id(b'n'), extra).await.unwrap();
             drop(finishes);
             drop(sender);
             handle.await.unwrap();
@@ -353,14 +362,14 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (sender, handle) = scheduler();
             let (first, started, mut finish) = job();
-            sender.send("a".into(), first).await.unwrap();
+            sender.send(peer_id(b'a'), first).await.unwrap();
             started.await.unwrap();
             for _ in 0..MAX_QUEUED_UPLOADS_PER_PEER {
                 let (job, _, _) = job();
-                sender.send("a".into(), job).await.unwrap();
+                sender.send(peer_id(b'a'), job).await.unwrap();
             }
             let (extra, _, _) = job();
-            let mut blocked = Box::pin(sender.send("a".into(), extra));
+            let mut blocked = Box::pin(sender.send(peer_id(b'a'), extra));
             assert!(blocked.as_mut().now_or_never().is_none());
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());

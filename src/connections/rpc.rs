@@ -7,13 +7,14 @@ use crate::{
     },
     peer::Peer,
     shares::{EntryParseError, Shares},
-    ui_messages::{UiEvent, UploadInfo},
+    ui_messages::{PeerInfo, UiEvent, UploadInfo},
     SharedState,
 };
 use futures::FutureExt;
 use harddrive_party_shared::{
     codec::{deserialize, serialize, DecodeError},
     wire_messages::{AnnouncePeer, IndexQuery, LsResponse, LsResponseError, ReadQuery, Request},
+    PeerId,
 };
 use log::{debug, error, info, warn};
 use quinn::WriteError;
@@ -48,7 +49,7 @@ struct ReadRequest {
     start: Option<u64>,
     end: Option<u64>,
     output: quinn::SendStream,
-    requester_name: String,
+    requester: PeerInfo,
 }
 
 /// Remote Procedure Call - process remote requests
@@ -59,8 +60,9 @@ pub struct Rpc {
     /// Channel for sending upload requests
     upload_tx: UploadSender<ReadRequest>,
     peer_announce_tx: Sender<PeerConnect>,
-    peers: Arc<Mutex<HashMap<String, Peer>>>,
+    peers: Arc<Mutex<HashMap<PeerId, Peer>>>,
     known_peers: KnownPeers,
+    verified_announcements: Arc<Mutex<HashMap<PeerId, AnnouncePeer>>>,
 }
 
 impl Rpc {
@@ -68,8 +70,9 @@ impl Rpc {
         shares: Shares,
         event_broadcaster: broadcast::Sender<UiEvent>,
         peer_announce_tx: Sender<PeerConnect>,
-        peers: Arc<Mutex<HashMap<String, Peer>>>,
+        peers: Arc<Mutex<HashMap<PeerId, Peer>>>,
         known_peers: KnownPeers,
+        verified_announcements: Arc<Mutex<HashMap<PeerId, AnnouncePeer>>>,
     ) -> Rpc {
         let uploader = Uploader {
             shares: shares.clone(),
@@ -86,11 +89,13 @@ impl Rpc {
             peer_announce_tx,
             peers,
             known_peers,
+            verified_announcements,
         }
     }
 
     /// Handle a request
-    pub async fn request(&self, buf: Vec<u8>, output: quinn::SendStream, peer_name: String) {
+    pub async fn request(&self, buf: Vec<u8>, output: quinn::SendStream, peer_id: PeerId) {
+        let peer_info = PeerInfo::from_id(peer_id);
         let request: Result<Request, DecodeError> = deserialize(&buf);
         match request {
             Ok(req) => {
@@ -107,7 +112,7 @@ impl Rpc {
                     }
                     Request::Read(ReadQuery { path, start, end }) => {
                         if self
-                            .read(path, start, end, output, peer_name)
+                            .read(path, start, end, output, peer_info)
                             .await
                             .is_err()
                         {
@@ -115,17 +120,54 @@ impl Rpc {
                         }
                     }
                     Request::AnnouncePeer(announce_peer) => {
-                        if announce_peer.announce_address.name == peer_name {
+                        let awaiting_self_announcement = self
+                            .peers
+                            .lock()
+                            .await
+                            .get(&peer_id)
+                            .is_some_and(|peer| peer.announcement.is_none());
+
+                        if announce_peer.peer_id() == peer_id {
+                            if !announce_peer.verify() {
+                                warn!(
+                                    "Closing connection to {} ({}) after invalid self-announcement",
+                                    PeerInfo::from_id(peer_id).name,
+                                    peer_id
+                                );
+                                if let Some(peer) = self.peers.lock().await.get(&peer_id) {
+                                    peer.connection
+                                        .close(1u32.into(), b"invalid self-announcement");
+                                }
+                                return;
+                            }
                             info!("Received self-announcement {announce_peer:?}");
-                            self.handle_self_announcement(&announce_peer, &peer_name)
-                                .await;
+                            self.handle_self_announcement(&announce_peer, peer_id).await;
+                        } else if awaiting_self_announcement {
+                            warn!(
+                                "Closing connection to {} ({}) after mismatched self-announcement",
+                                PeerInfo::from_id(peer_id).name,
+                                peer_id
+                            );
+                            if let Some(peer) = self.peers.lock().await.get(&peer_id) {
+                                peer.connection
+                                    .close(1u32.into(), b"mismatched self-announcement");
+                            }
                         } else {
+                            if !announce_peer.verify() {
+                                warn!(
+                                    "Dropping invalid gossip from {} about {}",
+                                    peer_id,
+                                    announce_peer.peer_id()
+                                );
+                                return;
+                            }
                             info!(
                                 "Received gossiped peer announcement from {} about {} ({:?})",
-                                peer_name,
-                                announce_peer.announce_address.name,
+                                peer_id,
+                                announce_peer.peer_id(),
                                 announce_peer.announce_address.connection_details
                             );
+                            self.store_and_relay_verified(&announce_peer, peer_id).await;
                             if self
                                 .peer_announce_tx
                                 .send(PeerConnect {
@@ -149,35 +191,54 @@ impl Rpc {
     }
 
     /// Handle a self-announcement and relay it to existing peers
-    async fn handle_self_announcement(&self, announce_peer: &AnnouncePeer, sender: &str) {
-        let other_connections = {
+    async fn handle_self_announcement(&self, announce_peer: &AnnouncePeer, sender: PeerId) {
+        {
             let mut peers = self.peers.lock().await;
 
             // Add the announce details to the Peer struct
-            if let Some(sender_peer) = peers.get_mut(sender) {
-                sender_peer.announce_address = Some(announce_peer.announce_address.clone());
+            if let Some(sender_peer) = peers.get_mut(&sender) {
+                sender_peer.announcement = Some(announce_peer.clone());
             } else {
                 warn!("Got self-announcement from peer we are not connected to");
             }
-
-            // Snapshot peers so we don't hold locks while awaiting network sends
-            peers
-                .iter()
-                .filter(|(other_name, _)| other_name.as_str() != sender)
-                .map(|(_, peer)| peer.connection.clone())
-                .collect::<Vec<_>>()
-        };
+        }
 
         // Also add it to the known peers list
         if let Err(err) = self.known_peers.add_peer(&announce_peer.announce_address) {
             warn!("Could not persist announce details for {sender}: {err}");
         }
 
-        // Tell all existing peers about this sender
+        self.store_and_relay_verified(announce_peer, sender).await;
+    }
+
+    /// Retain a verified record for the lifetime of this process and relay a new or changed
+    /// record once to every connection except the one it came from.
+    async fn store_and_relay_verified(&self, announce_peer: &AnnouncePeer, sender: PeerId) {
+        let should_relay = {
+            let mut announcements = self.verified_announcements.lock().await;
+            if announcements.get(&announce_peer.peer_id()) == Some(announce_peer) {
+                false
+            } else {
+                announcements.insert(announce_peer.peer_id(), announce_peer.clone());
+                true
+            }
+        };
+        if !should_relay {
+            return;
+        }
+        let other_connections = self
+            .peers
+            .lock()
+            .await
+            .iter()
+            .filter(|(other_id, _)| **other_id != sender && **other_id != announce_peer.peer_id())
+            .map(|(_, peer)| peer.connection.clone())
+            .collect::<Vec<_>>();
+
         for other_connection in other_connections {
             info!(
-                "Relaying self-announcement for {} to an existing peer connection",
-                sender
+                "Relaying verified announcement for {} to an existing peer connection",
+                announce_peer.peer_id()
             );
             let request = Request::AnnouncePeer(announce_peer.clone());
             if let Err(err) = SharedState::request_connection(request, &other_connection).await {
@@ -239,18 +300,19 @@ impl Rpc {
         start: Option<u64>,
         end: Option<u64>,
         output: quinn::SendStream,
-        requester_name: String,
+        requester: PeerInfo,
     ) -> Result<(), RpcError> {
+        let peer_id = requester.id;
         let stopped = output.stopped();
         let request = ReadRequest {
             path,
             start,
             end,
             output,
-            requester_name: requester_name.clone(),
+            requester,
         };
         tokio::select! {
-            result = self.upload_tx.send(requester_name, request) => {
+            result = self.upload_tx.send(peer_id, request) => {
                 result.map_err(|_| RpcError::ChannelClosed)
             },
             _ = stopped => Ok(()),
@@ -290,7 +352,7 @@ impl Uploader {
             start,
             end,
             mut output,
-            requester_name,
+            requester,
         } = read_request;
         match self.get_file_portion(path.clone(), start, end).await {
             Ok((file, size)) => {
@@ -325,7 +387,7 @@ impl Uploader {
                                 bytes_read,
                                 total_size: size,
                                 speed: speedometer.measure(),
-                                peer_name: requester_name.clone(),
+                                peer: requester.clone(),
                             }))
                             .is_err()
                         {
@@ -342,7 +404,7 @@ impl Uploader {
                         bytes_read,
                         total_size: size,
                         speed: speedometer.measure(),
-                        peer_name: requester_name,
+                        peer: requester,
                     }))
                     .is_err()
                 {
@@ -546,10 +608,13 @@ mod upload_tests {
         }
     }
 
+    const PEER_A: PeerId = PeerId::new([1; PeerId::LENGTH]);
+    const PEER_B: PeerId = PeerId::new([2; PeerId::LENGTH]);
+
     async fn request(
         client: &Connection,
         server: &Connection,
-        peer: &str,
+        peer: PeerId,
         path: &str,
     ) -> (ReadRequest, RecvStream) {
         let (mut send, recv) = client.open_bi().await.unwrap();
@@ -563,7 +628,7 @@ mod upload_tests {
                 start: None,
                 end: None,
                 output,
-                requester_name: peer.into(),
+                requester: PeerInfo::from_id(peer),
             },
             recv,
         )
@@ -576,24 +641,25 @@ mod upload_tests {
             let (_endpoint_a, client_a, server_a) = fixture.connect().await;
             let (_endpoint_b, client_b, server_b) = fixture.connect().await;
             let (sender, handle) = fixture.spawn();
-            let (large, mut large_recv) = request(&client_a, &server_a, "a", "shared/large").await;
-            sender.send("a".into(), large).await.unwrap();
+            let (large, mut large_recv) =
+                request(&client_a, &server_a, PEER_A, "shared/large").await;
+            sender.send(PEER_A, large).await.unwrap();
             // Observe that uploading began, then leave almost all data unread. The
             // file exceeds both receive credit and send buffering by a large margin.
             large_recv.read_exact(&mut [0; 1]).await.unwrap();
             let (next_a, mut next_a_recv) =
-                request(&client_a, &server_a, "a", "shared/small").await;
-            sender.send("a".into(), next_a).await.unwrap();
+                request(&client_a, &server_a, PEER_A, "shared/small").await;
+            sender.send(PEER_A, next_a).await.unwrap();
             let (mut next_b, mut next_b_recv) =
-                request(&client_b, &server_b, "b", "shared/small").await;
+                request(&client_b, &server_b, PEER_B, "shared/small").await;
             next_b.start = Some(1);
             next_b.end = Some(4);
-            sender.send("b".into(), next_b).await.unwrap();
+            sender.send(PEER_B, next_b).await.unwrap();
             assert_eq!(next_b_recv.read_to_end(16).await.unwrap(), b"mal");
             assert!(next_a_recv.read(&mut [0; 1]).now_or_never().is_none());
             let progress = loop {
                 if let UiEvent::Uploaded(progress) = fixture.events.recv().await.unwrap() {
-                    if progress.peer_name == "b" {
+                    if progress.peer.id == PEER_B {
                         break progress;
                     }
                 }
@@ -616,17 +682,17 @@ mod upload_tests {
             let fixture = Fixture::new().await;
             let (_endpoint, client, server) = fixture.connect().await;
             let (sender, handle) = fixture.spawn();
-            let (large, mut large_recv) = request(&client, &server, "a", "shared/large").await;
-            sender.send("a".into(), large).await.unwrap();
+            let (large, mut large_recv) = request(&client, &server, PEER_A, "shared/large").await;
+            sender.send(PEER_A, large).await.unwrap();
             large_recv.read_exact(&mut [0; 1]).await.unwrap();
             let (canceled, mut canceled_recv) =
-                request(&client, &server, "a", "shared/missing").await;
+                request(&client, &server, PEER_A, "shared/missing").await;
             let stopped = canceled.output.stopped();
-            sender.send("a".into(), canceled).await.unwrap();
+            sender.send(PEER_A, canceled).await.unwrap();
             canceled_recv.stop(0u32.into()).unwrap();
             stopped.await.unwrap();
-            let (next, mut next_recv) = request(&client, &server, "a", "shared/small").await;
-            sender.send("a".into(), next).await.unwrap();
+            let (next, mut next_recv) = request(&client, &server, PEER_A, "shared/small").await;
+            sender.send(PEER_A, next).await.unwrap();
             large_recv.stop(0u32.into()).unwrap();
             assert_eq!(next_recv.read_to_end(16).await.unwrap(), b"small");
             drop(sender);
@@ -643,12 +709,12 @@ mod upload_tests {
             let (_old_endpoint, old_client, old_server) = fixture.connect().await;
             let (_new_endpoint, new_client, new_server) = fixture.connect().await;
             let (sender, handle) = fixture.spawn();
-            let (large, mut recv) = request(&old_client, &old_server, "a", "shared/large").await;
-            sender.send("a".into(), large).await.unwrap();
+            let (large, mut recv) = request(&old_client, &old_server, PEER_A, "shared/large").await;
+            sender.send(PEER_A, large).await.unwrap();
             recv.read_exact(&mut [0; 1]).await.unwrap();
             let (next, mut next_recv) =
-                request(&new_client, &new_server, "a", "shared/small").await;
-            sender.send("a".into(), next).await.unwrap();
+                request(&new_client, &new_server, PEER_A, "shared/small").await;
+            sender.send(PEER_A, next).await.unwrap();
             old_client.close(0u32.into(), b"test disconnect");
             assert_eq!(next_recv.read_to_end(16).await.unwrap(), b"small");
             drop(sender);
@@ -663,7 +729,7 @@ mod upload_tests {
         timeout(Duration::from_secs(10), async {
             let fixture = Fixture::new().await;
             let (_endpoint, client, server) = fixture.connect().await;
-            let (canceled, mut recv) = request(&client, &server, "a", "shared/missing").await;
+            let (canceled, mut recv) = request(&client, &server, PEER_A, "shared/missing").await;
             let stopped = canceled.output.stopped();
             recv.stop(0u32.into()).unwrap();
             stopped.await.unwrap();
@@ -680,13 +746,13 @@ mod upload_tests {
             let fixture = Fixture::new().await;
             let (_endpoint, client, server) = fixture.connect().await;
             let (sender, handle) = fixture.spawn();
-            let (large, mut large_recv) = request(&client, &server, "a", "shared/large").await;
-            sender.send("a".into(), large).await.unwrap();
+            let (large, mut large_recv) = request(&client, &server, PEER_A, "shared/large").await;
+            sender.send(PEER_A, large).await.unwrap();
             large_recv.read_exact(&mut [0; 1]).await.unwrap();
             let mut queued_receivers = Vec::new();
             for _ in 0..8 {
-                let (next, recv) = request(&client, &server, "a", "shared/small").await;
-                sender.send("a".into(), next).await.unwrap();
+                let (next, recv) = request(&client, &server, PEER_A, "shared/small").await;
+                sender.send(PEER_A, next).await.unwrap();
                 queued_receivers.push(recv);
             }
             let db = sled::Config::new().temporary(true).open().unwrap();
@@ -696,15 +762,11 @@ mod upload_tests {
                 peer_announce_tx: tokio::sync::mpsc::channel(1).0,
                 peers: Default::default(),
                 known_peers: KnownPeers::new(db.open_tree("peers").unwrap()),
+                verified_announcements: Default::default(),
             };
-            let (next, mut recv) = request(&client, &server, "a", "shared/small").await;
-            let mut admission = Box::pin(rpc.read(
-                next.path,
-                next.start,
-                next.end,
-                next.output,
-                next.requester_name,
-            ));
+            let (next, mut recv) = request(&client, &server, PEER_A, "shared/small").await;
+            let mut admission =
+                Box::pin(rpc.read(next.path, next.start, next.end, next.output, next.requester));
             assert!(admission.as_mut().now_or_never().is_none());
             recv.stop(0u32.into()).unwrap();
             admission.await.unwrap();
