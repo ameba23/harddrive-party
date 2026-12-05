@@ -110,7 +110,9 @@ Peers connect to each other using [QUIC](https://en.wikipedia.org/wiki/QUIC), wi
 
 These [wire messages](./shared/src/wire_messages.rs) are serialized with [bincode-next](https://docs.rs/bincode-next) using the bincode 1-compatible legacy configuration.
 
-Both sides send their signed self-announcement on every new connection. Which can be gossiped to other peers.
+Both sides send their signed self-announcement on every new connection. Peers can gossip these announcements to other peers.
+
+Uploads run concurrently for up to four peers, with one active upload per peer.
 
 ### Shared files
 
