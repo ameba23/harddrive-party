@@ -14,10 +14,7 @@ pub fn Shares(
 
     let home_dir_if_exists = move || {
         let home_dir_option = home_dir.get();
-        match home_dir_option {
-            Some(h) => h,
-            None => Default::default(),
-        }
+        home_dir_option.unwrap_or_default()
     };
 
     let add_share_value = RwSignal::new(home_dir_if_exists());

@@ -20,7 +20,7 @@ impl KnownPeers {
 
     /// Add a peer who we know of through one of the discovery methods
     pub fn add_peer(&self, announce_address: &AnnounceAddress) -> Result<(), UiServerErrorWrapper> {
-        let connection_details = codec::serialize(&announce_address.connection_details)?;
+        let connection_details = codec::serialize(&announce_address.connection_candidates())?;
         self.db
             .insert(announce_address.public_key.as_bytes(), connection_details)?;
         Ok(())
@@ -37,11 +37,12 @@ impl KnownPeers {
             let (k, v) = kv_result.ok()?;
 
             let public_key = PeerId::new(k.as_ref().try_into().ok()?);
-            let connection_details: PeerConnectionDetails = codec::deserialize(&v).ok()?;
-            Some(AnnounceAddress {
-                public_key,
-                connection_details,
-            })
+            let candidates = codec::deserialize(&v)
+                .or_else(|_| {
+                    codec::deserialize::<PeerConnectionDetails>(&v).map(|detail| vec![detail])
+                })
+                .ok()?;
+            Some(AnnounceAddress::from_candidates(public_key, candidates))
         }))
     }
 }
@@ -52,21 +53,40 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn records_are_raw_keyed_and_round_trip_connection_details() {
+    fn records_are_raw_keyed_and_round_trip_connection_candidates() {
         let storage = TempDir::new().unwrap();
         let db = sled::open(storage.path()).unwrap();
         let tree = db.open_tree(b"k1").unwrap();
         let peers = KnownPeers::new(tree.clone());
-        let address = AnnounceAddress {
-            public_key: PeerId::new([17; 32]),
-            connection_details: PeerConnectionDetails::NoNat("203.0.113.17:7017".parse().unwrap()),
-        };
+        let address = AnnounceAddress::new(
+            PeerId::new([17; 32]),
+            PeerConnectionDetails::NoNat("203.0.113.17:7017".parse().unwrap()),
+            Some(PeerConnectionDetails::NoNat(
+                "[2001:db8::17]:7017".parse().unwrap(),
+            )),
+        );
 
         peers.add_peer(&address).unwrap();
 
         assert!(peers.has(&address.public_key));
         assert!(tree.contains_key(address.public_key.as_bytes()).unwrap());
         assert_eq!(peers.iter().collect::<Vec<_>>(), vec![address]);
+    }
+
+    #[test]
+    fn reads_single_candidate_records_written_by_main() {
+        let storage = TempDir::new().unwrap();
+        let db = sled::open(storage.path()).unwrap();
+        let tree = db.open_tree(b"k1").unwrap();
+        let public_key = PeerId::new([17; 32]);
+        let candidate = PeerConnectionDetails::NoNat("203.0.113.17:7017".parse().unwrap());
+        tree.insert(public_key.as_bytes(), codec::serialize(&candidate).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            KnownPeers::new(tree).iter().next(),
+            Some(AnnounceAddress::new(public_key, candidate, None)),
+        );
     }
 
     #[test]

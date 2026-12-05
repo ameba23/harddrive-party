@@ -165,7 +165,7 @@ impl Rpc {
                                 "Received gossiped peer announcement from {} about {} ({:?})",
                                 peer_id,
                                 announce_peer.peer_id(),
-                                announce_peer.announce_address.connection_details
+                                announce_peer.announce_address.connection_candidates()
                             );
                             self.store_and_relay_verified(&announce_peer, peer_id).await;
                             if self

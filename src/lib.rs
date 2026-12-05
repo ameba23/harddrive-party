@@ -771,12 +771,11 @@ mod tests {
             .clone();
         let forged_id = PeerId::new([88; 32]);
         let forged = wire_messages::AnnouncePeer {
-            announce_address: AnnounceAddress {
-                public_key: forged_id,
-                connection_details: wire_messages::PeerConnectionDetails::NoNat(
-                    "203.0.113.88:7088".parse().unwrap(),
-                ),
-            },
+            announce_address: AnnounceAddress::new(
+                forged_id,
+                wire_messages::PeerConnectionDetails::NoNat("203.0.113.88:7088".parse().unwrap()),
+                None,
+            ),
             signature: [0; 64],
         };
         assert!(!forged.verify());
@@ -840,10 +839,11 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let unreachable_peer = AnnounceAddress {
-            public_key: PeerId::new([42; 32]),
-            connection_details: wire_messages::PeerConnectionDetails::NoNat(unreachable_addr),
-        };
+        let unreachable_peer = AnnounceAddress::new(
+            PeerId::new([42; 32]),
+            wire_messages::PeerConnectionDetails::NoNat(unreachable_addr),
+            None,
+        );
 
         alice.connect_to_peer(unreachable_peer).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -887,10 +887,11 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let unreachable_peer = AnnounceAddress {
-            public_key: PeerId::new([43; 32]),
-            connection_details: wire_messages::PeerConnectionDetails::NoNat(unreachable_addr),
-        };
+        let unreachable_peer = AnnounceAddress::new(
+            PeerId::new([43; 32]),
+            wire_messages::PeerConnectionDetails::NoNat(unreachable_addr),
+            None,
+        );
 
         alice
             .connect_to_peer(unreachable_peer.clone())

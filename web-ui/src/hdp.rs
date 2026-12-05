@@ -90,28 +90,25 @@ pub fn HdpUi() -> impl IntoView {
     let app_context = AppContext::new(
         client,
         own_peer,
-        peers.clone(),
-        set_peers.clone(),
-        files.clone(),
-        set_files.clone(),
-        set_requests.clone(),
+        peers,
+        set_peers,
+        files,
+        set_files,
+        set_requests,
         uploads,
-        set_uploads.clone(),
+        set_uploads,
         set_add_or_remove_share_message,
-        set_error_message.clone(),
+        set_error_message,
         set_search_results,
-        set_pending_peers.clone(),
+        set_pending_peers,
         known_peers,
-        set_known_peers.clone(),
+        set_known_peers,
     );
 
     // Get initial info
     let client = app_context.client.get_untracked();
-    let set_error_message_for_info = set_error_message.clone();
+    let set_error_message_for_info = set_error_message;
     spawn_local(async move {
-        let set_announce_address = set_announce_address.clone();
-        let set_home_dir = set_home_dir.clone();
-        let set_own_peer = set_own_peer.clone();
         match client.info().await {
             Ok(info) => {
                 set_announce_address.update(|address| *address = Some(info.announce_address));
@@ -129,8 +126,6 @@ pub fn HdpUi() -> impl IntoView {
         };
     });
     {
-        let set_known_peers = set_known_peers.clone();
-        let set_error_message = set_error_message.clone();
         let client = app_context.client.get_untracked();
         spawn_local(async move {
             match client.known_peers().await {

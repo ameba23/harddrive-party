@@ -388,10 +388,11 @@ mod tests {
         let (known_cert, _) = generate_certificate().unwrap();
         let (_, known_id) = certificate_to_name(known_cert.clone()).unwrap();
         known_peers
-            .add_peer(&AnnounceAddress {
-                public_key: known_id,
-                connection_details: PeerConnectionDetails::NoNat("127.0.0.1:7001".parse().unwrap()),
-            })
+            .add_peer(&AnnounceAddress::new(
+                known_id,
+                PeerConnectionDetails::NoNat("127.0.0.1:7001".parse().unwrap()),
+                None,
+            ))
             .unwrap();
         let verifier = ClientVerification::new(known_peers);
 

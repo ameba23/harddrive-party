@@ -126,26 +126,30 @@ mod announce_tests {
     fn verifies_and_rejects_tampering_wrong_key_and_missing_domain() {
         let key = SigningKey::from_bytes(&[3; 32]);
         let other_key = SigningKey::from_bytes(&[4; 32]);
-        let address = AnnounceAddress {
-            public_key: PeerId::new(key.verifying_key().to_bytes()),
-            connection_details: PeerConnectionDetails::NoNat("127.0.0.1:4000".parse().unwrap()),
-        };
+        let address = AnnounceAddress::new(
+            PeerId::new(key.verifying_key().to_bytes()),
+            PeerConnectionDetails::NoNat("127.0.0.1:4000".parse().unwrap()),
+            Some(PeerConnectionDetails::NoNat("[::1]:4000".parse().unwrap())),
+        );
         let announcement = signed(address.clone(), &key);
         assert!(announcement.verify());
 
         let mut changed_address = announcement.clone();
-        changed_address.announce_address.connection_details =
-            PeerConnectionDetails::NoNat("127.0.0.1:4001".parse().unwrap());
+        changed_address.announce_address = AnnounceAddress::new(
+            address.public_key,
+            PeerConnectionDetails::NoNat("127.0.0.1:4000".parse().unwrap()),
+            Some(PeerConnectionDetails::NoNat("[::1]:4001".parse().unwrap())),
+        );
         assert!(!changed_address.verify());
 
         let mut changed_signature = announcement.clone();
         changed_signature.signature[0] ^= 1;
         assert!(!changed_signature.verify());
 
-        let wrong_key_address = AnnounceAddress {
-            public_key: PeerId::new(other_key.verifying_key().to_bytes()),
-            ..address.clone()
-        };
+        let wrong_key_address = AnnounceAddress::from_candidates(
+            PeerId::new(other_key.verifying_key().to_bytes()),
+            address.connection_candidates().to_vec(),
+        );
         assert!(!AnnouncePeer {
             announce_address: wrong_key_address,
             signature: announcement.signature,
@@ -163,10 +167,11 @@ mod announce_tests {
     #[test]
     fn truncated_signature_cannot_deserialize() {
         let key = SigningKey::from_bytes(&[8; 32]);
-        let address = AnnounceAddress {
-            public_key: PeerId::new(key.verifying_key().to_bytes()),
-            connection_details: PeerConnectionDetails::Symmetric("127.0.0.1".parse().unwrap()),
-        };
+        let address = AnnounceAddress::new(
+            PeerId::new(key.verifying_key().to_bytes()),
+            PeerConnectionDetails::Symmetric("127.0.0.1".parse().unwrap()),
+            None,
+        );
         let mut encoded = codec::serialize(&signed(address, &key)).unwrap();
         encoded.pop();
         assert!(codec::deserialize::<AnnouncePeer>(&encoded).is_err());

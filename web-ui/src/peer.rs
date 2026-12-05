@@ -353,11 +353,14 @@ pub fn Peers(
 }
 
 fn known_peer_connect_label(announce_address: &AnnounceAddress) -> &'static str {
-    match announce_address.connection_details {
-        PeerConnectionDetails::NoNat(_) => "Connect",
-        PeerConnectionDetails::Asymmetric(_) | PeerConnectionDetails::Symmetric(_) => {
-            "Attempt connect"
-        }
+    if announce_address
+        .connection_candidates()
+        .iter()
+        .any(|candidate| matches!(candidate, PeerConnectionDetails::NoNat(_)))
+    {
+        "Connect"
+    } else {
+        "Attempt connect"
     }
 }
 
@@ -386,12 +389,13 @@ mod tests {
     }
 
     fn test_address(byte: u8) -> AnnounceAddress {
-        AnnounceAddress {
-            public_key: harddrive_party_shared::PeerId::new([byte; 32]),
-            connection_details: harddrive_party_shared::wire_messages::PeerConnectionDetails::NoNat(
+        AnnounceAddress::new(
+            harddrive_party_shared::PeerId::new([byte; 32]),
+            harddrive_party_shared::wire_messages::PeerConnectionDetails::NoNat(
                 format!("203.0.113.{byte}:7007").parse().unwrap(),
             ),
-        }
+            None,
+        )
     }
 
     fn mount_host() -> HtmlElement {
@@ -452,14 +456,16 @@ mod tests {
 
     #[test]
     fn labels_nat_peers_as_attempt_connect() {
-        let direct_peer = AnnounceAddress {
-            connection_details: PeerConnectionDetails::NoNat("127.0.0.1:1234".parse().unwrap()),
-            public_key: harddrive_party_shared::PeerId::new([4; 32]),
-        };
-        let nat_peer = AnnounceAddress {
-            connection_details: PeerConnectionDetails::Symmetric("8.8.8.8".parse().unwrap()),
-            public_key: harddrive_party_shared::PeerId::new([5; 32]),
-        };
+        let direct_peer = AnnounceAddress::new(
+            harddrive_party_shared::PeerId::new([4; 32]),
+            PeerConnectionDetails::NoNat("127.0.0.1:1234".parse().unwrap()),
+            None,
+        );
+        let nat_peer = AnnounceAddress::new(
+            harddrive_party_shared::PeerId::new([5; 32]),
+            PeerConnectionDetails::Symmetric("8.8.8.8".parse().unwrap()),
+            None,
+        );
 
         assert_eq!(known_peer_connect_label(&direct_peer), "Connect");
         assert_eq!(known_peer_connect_label(&nat_peer), "Attempt connect");

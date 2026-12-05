@@ -3,12 +3,12 @@ use harddrive_party_shared::ui_messages::UploadInfo;
 use leptos::prelude::*;
 use std::collections::BTreeMap;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Uploads(BTreeMap<(harddrive_party_shared::PeerId, String), RwSignal<File>>);
 
 impl Uploads {
     pub fn new() -> Self {
-        Self(BTreeMap::new())
+        Self::default()
     }
 
     pub fn upsert(&mut self, upload: UploadInfo) {

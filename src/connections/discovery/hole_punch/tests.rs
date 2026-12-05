@@ -115,8 +115,9 @@ async fn probe_stops_after_bounded_attempts_when_all_datagrams_are_dropped() {
     .expect("probe exhaustion test timed out");
 }
 
-#[test]
-fn holepunch_inspection_respects_datagram_boundaries_and_preserves_input() {
+#[tokio::test]
+async fn holepunch_inspection_respects_datagram_boundaries_and_preserves_input() {
+    let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
     let (tx, mut rx) = broadcast::channel(16);
     let mut data = vec![
         vec![0, 77],            // One datagram, followed by unused buffer space.
@@ -143,7 +144,7 @@ fn holepunch_inspection_respects_datagram_boundaries_and_preserves_input() {
     let original_data = data.clone();
     let original_metas = format!("{metas:?}");
     let bufs: Vec<_> = data.iter_mut().map(|buf| IoSliceMut::new(buf)).collect();
-    forward_holepunch(&tx, &bufs, &metas, 5);
+    forward_holepunch(&tx, &socket, &bufs, &metas, 5);
     for (byte, port) in [(0, 1000), (1, 1001), (0, 1001), (1, 1001), (1, 1003)] {
         let packet = rx.try_recv().unwrap();
         assert_eq!(packet.data, [byte]);

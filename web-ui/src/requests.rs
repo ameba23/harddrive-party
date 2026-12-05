@@ -40,7 +40,7 @@ impl Requests {
 
 fn request_files(files: &BTreeMap<PeerPath, File>, peer_path: &PeerPath) -> Vec<File> {
     let mut upper_bound = peer_path.path.clone();
-    upper_bound.push_str("~");
+    upper_bound.push('~');
     let mut request_files = Vec::new();
     if let Some(file) = files.get(peer_path) {
         request_files.push(file.clone());

@@ -204,6 +204,7 @@ pub struct AppContext {
 }
 
 impl AppContext {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: UiClient,
         own_peer: ReadSignal<Option<PeerInfo>>,
@@ -275,9 +276,9 @@ impl AppContext {
 
     pub fn shares_query(&self, query: IndexQuery) {
         let client = self.client.get_untracked();
-        let set_files = self.set_files.clone();
+        let set_files = self.set_files;
         let own_peer = self.own_peer.get_untracked();
-        let set_error_message = self.set_error_message.clone();
+        let set_error_message = self.set_error_message;
         spawn_local(async move {
             match client.shares(query).await {
                 Ok(mut shares_stream) => {
@@ -293,12 +294,9 @@ impl AppContext {
                                                     peer: own_peer.clone(),
                                                     path: entry.name.clone(),
                                                 };
-                                                if !files.contains_key(&peer_path) {
-                                                    files.insert(
-                                                        peer_path,
-                                                        File::from_entry(entry, own_peer.clone()),
-                                                    );
-                                                }
+                                                files.entry(peer_path).or_insert_with(|| {
+                                                    File::from_entry(entry, own_peer.clone())
+                                                });
                                             }
                                         });
                                     } else {
@@ -325,10 +323,10 @@ impl AppContext {
 
     pub fn download(&self, peer_path: PeerPath) {
         let client = self.client.get_untracked();
-        let set_requests = self.set_requests.clone();
-        let set_files = self.set_files.clone();
-        let files = self.get_files.clone();
-        let set_error_message = self.set_error_message.clone();
+        let set_requests = self.set_requests;
+        let set_files = self.set_files;
+        let files = self.get_files;
+        let set_error_message = self.set_error_message;
         spawn_local(async move {
             match client.download(&peer_path).await {
                 Ok(id) => {
@@ -371,7 +369,7 @@ impl AppContext {
                         // Mark all files below this one in the dir heirarchy as
                         // requested
                         let mut upper_bound = peer_path.path.clone();
-                        upper_bound.push_str("~");
+                        upper_bound.push('~');
                         for (_, file) in files.range_mut(
                             peer_path.clone()..PeerPath {
                                 peer: peer_path.peer.clone(),
@@ -391,8 +389,8 @@ impl AppContext {
 
     pub fn connect(&self, announce_address: String) {
         let client = self.client.get_untracked();
-        let set_error_message = self.set_error_message.clone();
-        let set_pending_peers = self.set_pending_peers.clone();
+        let set_error_message = self.set_error_message;
+        let set_pending_peers = self.set_pending_peers;
         spawn_local(async move {
             match client.connect(announce_address.clone()).await {
                 Ok(()) => {
@@ -410,10 +408,10 @@ impl AppContext {
 
     pub fn disconnect(&self, peer: PeerInfo) {
         let client = self.client.get_untracked();
-        let set_error_message = self.set_error_message.clone();
-        let set_peers = self.set_peers.clone();
-        let set_files = self.set_files.clone();
-        let set_search_results = self.set_search_results.clone();
+        let set_error_message = self.set_error_message;
+        let set_peers = self.set_peers;
+        let set_files = self.set_files;
+        let set_search_results = self.set_search_results;
         spawn_local(async move {
             match client.disconnect(peer.id).await {
                 Ok(()) => {
@@ -438,9 +436,9 @@ impl AppContext {
 
     pub fn files(&self, query: FilesQuery) {
         let client = self.client.get_untracked();
-        let set_peers = self.set_peers.clone();
-        let set_files = self.set_files.clone();
-        let set_error_message = self.set_error_message.clone();
+        let set_peers = self.set_peers;
+        let set_files = self.set_files;
+        let set_error_message = self.set_error_message;
         spawn_local(async move {
             match client.files(query).await {
                 Ok(mut files_stream) => {
@@ -490,9 +488,9 @@ impl AppContext {
 
     pub fn requests(&self, set_requests: WriteSignal<Requests>) {
         let client = self.client.get_untracked();
-        let set_files = self.set_files.clone();
+        let set_files = self.set_files;
         let self_clone = self.clone();
-        let set_error_message = self.set_error_message.clone();
+        let set_error_message = self.set_error_message;
         debug!("Requests");
         spawn_local(async move {
             match client.requests().await {
@@ -533,7 +531,7 @@ impl AppContext {
 
                                 // Now set all child files to the same download status
                                 let mut upper_bound = peer_path.path.clone();
-                                upper_bound.push_str("~");
+                                upper_bound.push('~');
                                 for (_, file) in files.iter_mut().filter(|(candidate, _)| {
                                     candidate.peer.id == peer_path.peer.id
                                         && candidate.path >= peer_path.path
@@ -563,8 +561,8 @@ impl AppContext {
 
     pub fn requested_files(&self, request: UiDownloadRequest) {
         let client = self.client.get_untracked();
-        let set_files = self.set_files.clone();
-        let set_error_message = self.set_error_message.clone();
+        let set_files = self.set_files;
+        let set_error_message = self.set_error_message;
         spawn_local(async move {
             match client.requested_files(request.request_id).await {
                 Ok(mut stream) => {
@@ -630,7 +628,7 @@ impl AppContext {
     pub fn add_share(&self, share_dir: String) {
         let client = self.client.get_untracked();
         let self_clone = self.clone();
-        let set_error_message = self.set_error_message.clone();
+        let set_error_message = self.set_error_message;
         spawn_local(async move {
             match client.add_share(share_dir).await {
                 Ok(num_files_added) => {
@@ -672,7 +670,7 @@ impl AppContext {
                     });
                 }
                 Err(err) => self_clone.set_error_message.update(|error_messages| {
-                    error_messages.insert(err.into());
+                    error_messages.insert(err);
                 }),
             }
         });
@@ -688,9 +686,9 @@ impl AppContext {
             peer_id: None,
         };
         let client = self.client.get_untracked();
-        let set_search_results = self.set_search_results.clone();
-        let set_files = self.set_files.clone();
-        let set_error_message = self.set_error_message.clone();
+        let set_search_results = self.set_search_results;
+        let set_files = self.set_files;
+        let set_error_message = self.set_error_message;
         spawn_local(async move {
             match client.files(query).await {
                 Ok(mut files_stream) => {

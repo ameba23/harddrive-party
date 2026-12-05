@@ -101,7 +101,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
     let download_button = move || {
         if file.download_status.get() == DownloadStatus::Nothing
             && !is_shared
-            && file.request.get() == None
+            && file.request.get().is_none()
             && context != FileDisplayContext::Transfer
         {
             let app_ctx = app_context_1.clone();
@@ -123,7 +123,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                 </span>
             })
         } else {
-            Either::Right(view! {})
+            Either::Right(())
         }
     };
 
@@ -175,7 +175,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
             }
 
             Some(false) => EitherOf4::C(view! { <Icon icon=icondata::AiFileOutlined /> }),
-            None => EitherOf4::D(view! {}),
+            None => EitherOf4::D(()),
         };
         let (display_name, indentation) = match full_path.rsplit_once('/') {
             Some((path, name)) => {
@@ -271,19 +271,7 @@ pub fn File(file: File, is_shared: bool, context: FileDisplayContext) -> impl In
                             }
                         }
                     }}
-                    {move || {
-                        if is_shared {
-                            view! {
-                                // view! { <span><Preview file_path=&file_name.get() shared=true /></span> }
-                                <span></span>
-                            }
-                        } else {
-                            view! {
-                                // view! { <span><Preview file_path=&file_name.get() shared=true /></span> }
-                                <span></span>
-                            }
-                        }
-                    }}
+                    <span></span>
                 </div>
             </TableCell>
         </TableRow>
@@ -443,7 +431,7 @@ fn Preview<'a>(file_path: &'a str, shared: bool) -> impl IntoView {
         Some(location) => {
             let protocol = location.protocol().unwrap_or("http:".to_string());
             let host = location.host().unwrap_or("localhost:3030".to_string());
-            let escaped_path = urlencoding::encode(&file_path);
+            let escaped_path = urlencoding::encode(file_path);
             Either::Left(view! {
                 <span>
                     <a

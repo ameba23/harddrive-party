@@ -91,10 +91,11 @@ impl MockClient {
             id: PeerId::new([9; 32]),
             name: "mock-ui".to_string(),
             os_home_dir: Some("/home/pumkin".to_string()),
-            announce_address: AnnounceAddress {
-                public_key: PeerId::new([9; 32]),
-                connection_details: PeerConnectionDetails::NoNat("127.0.0.1:3031".parse().unwrap()),
-            }
+            announce_address: AnnounceAddress::new(
+                PeerId::new([9; 32]),
+                PeerConnectionDetails::NoNat("127.0.0.1:3031".parse().unwrap()),
+                None,
+            )
             .to_string(),
         })
     }
@@ -143,11 +144,12 @@ impl MockClient {
     }
     pub async fn known_peers(&self) -> Result<Vec<AnnounceAddress>, ClientError> {
         Ok((1..=4)
-            .map(|byte| AnnounceAddress {
-                public_key: PeerId::new([byte; 32]),
-                connection_details: PeerConnectionDetails::NoNat(
-                    format!("203.0.113.{byte}:7007").parse().unwrap(),
-                ),
+            .map(|byte| {
+                AnnounceAddress::new(
+                    PeerId::new([byte; 32]),
+                    PeerConnectionDetails::NoNat(format!("203.0.113.{byte}:7007").parse().unwrap()),
+                    None,
+                )
             })
             .collect())
     }
@@ -288,17 +290,17 @@ pub fn start_mock_events(scenario: MockScenario) -> Receiver<UiEvent> {
                 upload_bytes = 0;
             }
 
-            if matches!(scenario, MockScenario::Errory) && tick % 12 == 0 {
-                if out_tx
+            if matches!(scenario, MockScenario::Errory)
+                && tick.is_multiple_of(12)
+                && out_tx
                     .send(UiEvent::PeerConnectionFailed {
                         peer: mock_peer("lunarTulipOx", 2),
                         error: "Simulated timeout".to_string(),
                     })
                     .await
                     .is_err()
-                {
-                    break;
-                }
+            {
+                break;
             }
         }
     });

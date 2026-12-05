@@ -7,7 +7,12 @@ use thaw::*;
 pub fn AnnounceAddressView(announce_address: AnnounceAddress) -> impl IntoView {
     let peer = PeerInfo::from_id(announce_address.public_key);
     let name = format!("{}#{}", peer.name, peer.id.abbreviated());
-    let details = announce_address.connection_details.to_string();
+    let details = announce_address
+        .connection_candidates()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     view! {
         <span class="announce-address">
             <Icon icon=icondata::AiUserOutlined />
@@ -46,13 +51,13 @@ mod tests {
     #[wasm_bindgen_test]
     fn renders_decoded_announce_address() {
         let host = mount_host();
-        let announce_address = AnnounceAddress {
-            public_key: harddrive_party_shared::PeerId::new([1; 32]),
-            connection_details:
-                harddrive_party_shared::wire_messages::PeerConnectionDetails::Asymmetric(
-                    "203.0.113.10:4242".parse().unwrap(),
-                ),
-        };
+        let announce_address = AnnounceAddress::new(
+            harddrive_party_shared::PeerId::new([1; 32]),
+            harddrive_party_shared::wire_messages::PeerConnectionDetails::Asymmetric(
+                "203.0.113.10:4242".parse().unwrap(),
+            ),
+            None,
+        );
         let expected_name = PeerInfo::from_id(announce_address.public_key).name;
         let handle = mount_to(host.clone(), || {
             view! {
@@ -71,12 +76,13 @@ mod tests {
     #[wasm_bindgen_test]
     fn renders_announced_name_and_connection_details() {
         let host = mount_host();
-        let announce_address = AnnounceAddress {
-            public_key: harddrive_party_shared::PeerId::new([2; 32]),
-            connection_details: harddrive_party_shared::wire_messages::PeerConnectionDetails::NoNat(
+        let announce_address = AnnounceAddress::new(
+            harddrive_party_shared::PeerId::new([2; 32]),
+            harddrive_party_shared::wire_messages::PeerConnectionDetails::NoNat(
                 "203.0.113.88:7007".parse().unwrap(),
             ),
-        };
+            None,
+        );
         let expected_name = PeerInfo::from_id(announce_address.public_key).name;
         let handle = mount_to(host.clone(), || {
             view! {
