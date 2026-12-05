@@ -5,7 +5,6 @@ version = "0.0.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["peg <ameba23@systemli.org>"]
-homepage = "https://gitlab.com/pegpeg/harddrive-party"
 repository = "https://gitlab.com/pegpeg/harddrive-party"
 keywords = ["peer-to-peer", "filesharing", "file-sharing", "p2p"]
 
