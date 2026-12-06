@@ -484,3 +484,54 @@ async fn quic_ipv6_bulk_transfer_holepunch_and_mtu_discovery() {
     }
     quic_transfer_with_holepunch(Ipv6Addr::LOCALHOST.into(), true).await;
 }
+
+#[test]
+fn expected_sender_matches_exact_addr_or_ip() {
+    let addr: SocketAddr = "203.0.113.10:1234".parse().unwrap();
+    let same_ip: SocketAddr = "203.0.113.10:5678".parse().unwrap();
+    let other_ip: SocketAddr = "198.51.100.20:1234".parse().unwrap();
+
+    assert!(ExpectedPunchSender::SocketAddr(addr).matches(addr));
+    assert!(!ExpectedPunchSender::SocketAddr(addr).matches(same_ip));
+    assert!(ExpectedPunchSender::IpAddr(addr.ip()).matches(same_ip));
+    assert!(!ExpectedPunchSender::IpAddr(addr.ip()).matches(other_ip));
+}
+
+#[test]
+fn incoming_packet_matching_accepts_only_holepunch_packets_from_expected_sender() {
+    let expected: SocketAddr = "203.0.113.10:1234".parse().unwrap();
+    let unexpected: SocketAddr = "198.51.100.20:1234".parse().unwrap();
+
+    let init = IncomingHolepunchPacket {
+        data: INIT_PUNCH,
+        from: expected,
+    };
+    let ack = IncomingHolepunchPacket {
+        data: ACK_PUNCH,
+        from: expected,
+    };
+    let invalid = IncomingHolepunchPacket {
+        data: [9],
+        from: expected,
+    };
+    let wrong_sender = IncomingHolepunchPacket {
+        data: INIT_PUNCH,
+        from: unexpected,
+    };
+
+    let matcher = ExpectedPunchSender::IpAddr(expected.ip());
+    assert!(incoming_packet_matches(&init, matcher));
+    assert!(incoming_packet_matches(&ack, matcher));
+    assert!(!incoming_packet_matches(&invalid, matcher));
+    assert!(!incoming_packet_matches(&wrong_sender, matcher));
+}
+
+#[test]
+fn random_unknown_port_addr_never_uses_zero_port() {
+    let ip: IpAddr = "203.0.113.10".parse().unwrap();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+
+    for _ in 0..1024 {
+        assert_ne!(SocketAddr::new(ip, random_nonzero_port(&mut rng)).port(), 0);
+    }
+}
