@@ -454,6 +454,25 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rejects_an_explicit_ipv6_primary_address() {
+        let storage = TempDir::new().unwrap();
+        let downloads = storage.path().to_path_buf();
+        let result = Hdp::new(
+            storage,
+            vec![],
+            downloads,
+            false,
+            Some("[::1]:0".parse().unwrap()),
+            None,
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("expected an error for an IPv6 primary address");
+        };
+        assert!(err.to_string().contains("must be IPv4"));
+    }
+
     async fn setup_connected_peers(
         share_dirs: Vec<String>,
     ) -> (
