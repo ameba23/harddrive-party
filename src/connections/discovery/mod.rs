@@ -89,6 +89,10 @@ impl PeerDiscovery {
         } else {
             SocketAddr::new(local_ip()?, 0)
         };
+        anyhow::ensure!(
+            local_addr.is_ipv4(),
+            "the primary QUIC UDP address must be IPv4; IPv6 is configured automatically"
+        );
 
         // Get IPV6 if available
         let ipv6_addr = local_ipv6().ok().and_then(|ip| match ip {
@@ -440,7 +444,7 @@ pub async fn handle_connection_candidate(
                     "Starting birthday-paradox symmetric side: peer={} remote_ip={}",
                     peer_name, remote_ip
                 );
-                let (socket, socket_address) = birthday_symmetric_side(remote_ip).await?;
+                let (socket, socket_address) = birthday_symmetric_side(*remote_ip).await?;
                 info!(
                     "Birthday-paradox symmetric side obtained socket for peer={} remote_addr={}",
                     peer_name, socket_address

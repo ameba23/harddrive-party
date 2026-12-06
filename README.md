@@ -9,11 +9,11 @@ Allows two or more peers to share files. Peers can choose directories to share, 
 
 - Local and remote download/upload queueing.
 - Minimal initial setup - don't need to wait long for shared files to index (no hashing).
-- UDP hole-punching, including asymmetric-to-symmetric and symmetric-to-symmetric NAT connections using the birthday paradox. For an explanation, see [Tailscale's NAT traversal article](https://tailscale.com/blog/how-nat-traversal-works).
+- IPv4 and optional IPv6 peer connections, with UDP hole-punching for peers behind NAT or a firewall. See [Tailscale's NAT traversal article](https://tailscale.com/blog/how-nat-traversal-works) for background.
 - Practical for transferring large media collections.
 - Remote control via websocket / HTTP interface. Can be run on a headless device or NAS and controlled from another computer.
 - Minimal reliance on centralised infrastructure - servers are only used for STUN.
-- Offline-first: Local-network discovery using mDNS. Startup currently still performs STUN NAT detection.
+- Local-network discovery using mDNS.
 - Support slow / intermittent connections - downloads continue from where they left off following dropped connection or restarting the process.
 - Hackable open source protocol.
 
@@ -42,7 +42,7 @@ Open `http://127.0.0.1:3030` in your browser.
     - `--storage <PATH>` (defaults to `$XDG_DATA_HOME/harddrive-party` or `~/.local/share/harddrive-party`)
     - `--download-dir <PATH>` (defaults to `~/Downloads`)
     - `--no-mdns` (disable local-network discovery)
-    - `--local-address <IP:PORT>` (local QUIC socket address to bind for peer connections; defaults to the local IP and previously used port, or an OS-assigned port if none is stored)
+    - `--local-address <IP:PORT>` (primary IPv4 QUIC socket address; defaults to the local IPv4 address and previously used port, or an OS-assigned port if none is stored)
     - `--stun-server <HOST:PORT>` (repeatable, overrides the built-in STUN server list)
 - `connect <announce-address>`
   - Ask the running process to connect to a peer.
@@ -67,11 +67,10 @@ Open `http://127.0.0.1:3030` in your browser.
 
 Global options:
 
-- `--ui-address <URL>` (default `http://127.0.0.1:3030`) for commands that talk to the UI server.
+- `--ui-address <URL>` (default `http://127.0.0.1:3030`) sets where `start` serves the UI and where other commands reach it.
 - `--verbose` to enable debug logging (`harddrive_party=debug`).
 
-In the CLI commands you can either refer to peers by peer public key (43-character, URL-safe, unpadded
-base64) or an animal-name derived from it for convenience.
+In CLI commands that take a peer selector, use the public key (43 characters of URL-safe, unpadded base64) or the exact, case-sensitive display name if it identifies a single peer. The `connect` command takes the complete announce address.
 
 Send your 'announce address' to someone you want to connect to (using some external messaging system).
 
@@ -92,13 +91,17 @@ Shared directories can also be added or removed at runtime from the 'Shares' tab
 ### Peer discovery
 
 There are 3 methods of peer discovery:
-- Manual connections by entering an announce code in the UI. A code contains the peer's Ed25519 public key as well as IP address, port, and NAT-type.
+- Manual connections by entering an announce address in the UI or passing it to `connect`. It contains the peer's Ed25519 public key and its connection candidates. Each candidate contains an IP address, a NAT type, and a port when one can be advertised.
 - 'Gossiped' connections by which peers who are already connected can pass on the details of others they are also connected to. These contain a signature to ensure the peer intended for their details to be gossiped and that the public key matches the connection details.
 - [Multicast DNS](https://en.wikipedia.org/wiki/Multicast_DNS) is also used to find peers connected to the same local network.
 
 UDP hole-punching is used to connect peers who are behind a NAT or firewall.
 
-Peers discovered manually, through gossip, or through mDNS are stored as known peers. Known peers are used for certificate verification and shown in the UI. On startup, the app attempts to reconnect to known peers with a public address and no NAT. UDP hole-punching supports connections between symmetric NATs using a probabilistic approach.
+Peers discovered manually, through gossip, or through mDNS are stored as known peers. Known peers are used for certificate verification and shown in the UI. On startup, the app attempts to reconnect to known peers with an IPv4 candidate classified as having no NAT.
+
+Startup requires two successful IPv4 STUN responses from distinct server addresses. When an eligible local IPv6 address is detected, the app opens a separate IPv6 socket on an OS-assigned port and advertises it alongside IPv4. For manual connections and gossip, discovery tries IPv6 first when both peers advertise it. If IPv6 hole-punching fails, discovery can try IPv4 when both peers advertise it.
+
+Hole-punching between asymmetric and symmetric NATs, or between two symmetric NATs, uses probabilistic port probing. Both peers need to attempt hole-punching, and a connection may take several tries.
 
 ### Transport
 
@@ -110,9 +113,9 @@ Peers connect to each other using [QUIC](https://en.wikipedia.org/wiki/QUIC), wi
 
 These [wire messages](./shared/src/wire_messages.rs) are serialized with [bincode-next](https://docs.rs/bincode-next) using the bincode 1-compatible legacy configuration.
 
-Both sides send their signed self-announcement on every new connection. Peers can gossip these announcements to other peers.
+Both sides send their signed self-announcement on every new connection. Peers can gossip these announcements to other peers. Use matching app versions when connecting peers. Older releases used different announce address and gossip formats, so exchange fresh announce addresses after upgrading.
 
-Uploads run concurrently for up to four peers, with one active upload per peer.
+Uploads run concurrently for up to four peers, with one active upload per peer. Each peer's requests run in order, and waiting peers take turns as slots free up. The queue holds up to 64 requests in total and up to eight per peer, in addition to active uploads.
 
 ### Shared files
 
@@ -139,7 +142,7 @@ Most `/api/*` payloads use the bincode wire format rather than JSON (see [`share
 
 ### Peer identity and names
 
-There are no usernames. A peer is identified by its Ed25519 public key. In the UI a adjective-and-animal string derived from that key (for example, `PersianChinchilla`) is used.
+A peer is identified by its Ed25519 public key. The UI displays an adjective-and-animal name derived from that key, such as `PersianChinchilla`.
 
 ## Logging
 

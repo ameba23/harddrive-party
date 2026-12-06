@@ -57,6 +57,8 @@ const RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(120);
 /// How long to wait for the QUIC endpoint to drain during graceful shutdown.
 const SHUTDOWN_WAIT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the listening side of a symmetric-to-symmetric punch waits for QUIC.
+const SYMMETRIC_QUIC_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A harddrive-party instance
 pub struct Hdp {
     /// Shared state between UI server and backend
@@ -687,6 +689,13 @@ async fn connect_to_peer(
         announce_address,
     } = peer;
 
+    let both_symmetric = socket_option.is_some()
+        && matches!(server_connection, ServerConnection::Symmetric(..))
+        && matches!(
+            announce_address.get_ipv4_candidate(),
+            Some(PeerConnectionDetails::Symmetric(_))
+        );
+
     let endpoint = match server_connection {
         ServerConnection::WithEndpoint(endpoint) => endpoint,
         ServerConnection::Symmetric(cert_der, priv_key_der) => {
@@ -710,8 +719,13 @@ async fn connect_to_peer(
         }
     };
 
-    let connection =
-        connect_with_backoff(&endpoint, socket_address, &announce_address, "peer").await?;
+    // Both sides have a temporary endpoint. Give them complementary QUIC roles.
+    let incoming = both_symmetric && shared_state.id < announce_address.public_key;
+    let connection = if incoming {
+        accept_symmetric_connection(&endpoint).await?
+    } else {
+        connect_with_backoff(&endpoint, socket_address, &announce_address, "peer").await?
+    };
 
     let remote_cert = get_certificate_from_connection(&connection).map_err(|err| {
         UiServerError::ConnectionError(format!("When getting certificate: {err:?}"))
@@ -721,13 +735,30 @@ async fn connect_to_peer(
         shared_state,
         rpc,
         connection,
-        false,
+        incoming,
         Some((discovery_method, announce_address)),
         remote_cert,
     )
     .await?;
 
     Ok(())
+}
+
+async fn accept_symmetric_connection(
+    endpoint: &Endpoint,
+) -> Result<quinn::Connection, UiServerError> {
+    timeout(SYMMETRIC_QUIC_ACCEPT_TIMEOUT, async {
+        let incoming = endpoint.accept().await.ok_or_else(|| {
+            UiServerError::ConnectionError("Symmetric QUIC endpoint closed".to_string())
+        })?;
+        incoming.await.map_err(|err| {
+            UiServerError::ConnectionError(format!("When accepting symmetric connection: {err}"))
+        })
+    })
+    .await
+    .map_err(|_| {
+        UiServerError::ConnectionError("Timed out waiting for symmetric peer".to_string())
+    })?
 }
 
 /// Given a TLS certificate, get a 32 byte public key and a human-readable
@@ -874,4 +905,84 @@ async fn connect_with_backoff(
         }
     }
     unreachable!("Loop either returns success or error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connections::discovery::stun::test_utils::spawn_mock_stun_server;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn symmetric_peers_establish_quic_on_the_punched_sockets() {
+        let (stun_1, stun_task_1) =
+            spawn_mock_stun_server(Some("8.8.8.8:4000".parse().unwrap())).await;
+        let (stun_2, stun_task_2) =
+            spawn_mock_stun_server(Some("8.8.8.8:4001".parse().unwrap())).await;
+        let setup_peer = || async {
+            let storage = TempDir::new().unwrap();
+            let downloads = storage.path().to_path_buf();
+            Hdp::new(
+                storage,
+                vec![],
+                downloads,
+                false,
+                Some("127.0.0.1:0".parse().unwrap()),
+                Some(vec![stun_1.clone(), stun_2.clone()]),
+            )
+            .await
+            .unwrap()
+        };
+        let (alice, bob) = tokio::join!(setup_peer(), setup_peer());
+        stun_task_1.abort();
+        stun_task_2.abort();
+        // Loopback sockets stand in for the pair returned by hole punching.
+        let alice_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bob_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let alice_addr = alice_socket.local_addr().unwrap();
+        let bob_addr = bob_socket.local_addr().unwrap();
+
+        let symmetric_peer = |id, local_socket, remote_addr: SocketAddr| DiscoveredPeer {
+            socket_address: remote_addr,
+            socket_option: Some(local_socket),
+            discovery_method: DiscoveryMethod::Direct,
+            announce_address: AnnounceAddress::new(
+                id,
+                PeerConnectionDetails::Symmetric(remote_addr.ip()),
+                None,
+            ),
+        };
+        let bob_peer = symmetric_peer(bob.shared_state.id, alice_socket, bob_addr);
+        let alice_peer = symmetric_peer(alice.shared_state.id, bob_socket, alice_addr);
+        alice
+            .shared_state
+            .known_peers
+            .add_peer(&bob_peer.announce_address)
+            .unwrap();
+        bob.shared_state
+            .known_peers
+            .add_peer(&alice_peer.announce_address)
+            .unwrap();
+
+        let (alice_result, bob_result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                connect_to_peer(
+                    alice.server_connection,
+                    alice.shared_state.clone(),
+                    alice.rpc.clone(),
+                    bob_peer
+                ),
+                connect_to_peer(
+                    bob.server_connection,
+                    bob.shared_state.clone(),
+                    bob.rpc.clone(),
+                    alice_peer
+                ),
+            )
+        })
+        .await
+        .expect("QUIC handshake must complete on the punched sockets");
+        alice_result.unwrap();
+        bob_result.unwrap();
+    }
 }

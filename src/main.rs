@@ -53,7 +53,7 @@ enum CliCommand {
         /// Custom STUN server to use for discovery (may be given multiple times)
         #[arg(long, value_name = "HOST:PORT")]
         stun_server: Vec<String>,
-        /// Local socket address to listen on for QUIC peer connections.
+        /// Local IPv4 socket address to listen on for QUIC peer connections.
         /// Defaults to the local IP and previously used port, or an OS-assigned port if none is stored.
         #[arg(long, value_name = "IP:PORT")]
         local_address: Option<SocketAddr>,
