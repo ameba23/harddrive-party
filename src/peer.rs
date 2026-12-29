@@ -21,7 +21,7 @@ use quinn::{Connection, RecvStream};
 use std::sync::{Arc, Mutex};
 use tokio::{
     fs::{create_dir, create_dir_all, symlink_metadata, File, OpenOptions},
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::broadcast,
 };
 
@@ -188,123 +188,105 @@ async fn download(
     let (mut file, start_offset) =
         setup_download(download_dir, &requested_file.path, requested_file.size).await?;
 
-    // Bytes read from this file
-    let mut bytes_read: u64 = start_offset.unwrap_or_default();
-
-    // A running total of all files downloaded in this request
-    let mut total_bytes_read = progress_request;
-
-    let mut final_speed = 0;
-    if start_offset >= Some(requested_file.size) {
-        debug!("File already downloaded");
-    } else {
-        debug!(
-            "Requesting {} from offset {:?}",
-            requested_file.path, start_offset
-        );
-
-        let mut recv = make_read_request(connection, requested_file, start_offset).await?;
-        let mut buf: [u8; DOWNLOAD_BLOCK_SIZE] = [0; DOWNLOAD_BLOCK_SIZE];
-
-        let mut bytes_read_since_last_ui_update = 0;
-        let mut speedometer = Speedometer::new(Duration::from_secs(5));
-        let mut last_ui_update = Instant::now();
-
-        loop {
-            // TODO try reading chunks with offset to avoid head of line blocking
-            // let recv_result = recv.read(&mut buf).await;
-            match recv.read(&mut buf).await {
-                Ok(Some(n)) => {
-                    bytes_read_since_last_ui_update += n as u64;
-                    speedometer.entry(n);
-
-                    if let Err(error) = file.write(&buf[..n]).await {
-                        warn!("Cannot write downloading file {error:?}");
-                        break;
-                    }
-
-                    let elapsed = last_ui_update.elapsed();
-                    let should_emit = (bytes_read_since_last_ui_update >= MIN_UI_UPDATE_BYTES
-                        && elapsed >= MIN_UI_UPDATE_INTERVAL)
-                        || elapsed >= MAX_UI_UPDATE_INTERVAL;
-                    if should_emit {
-                        bytes_read += bytes_read_since_last_ui_update;
-                        total_bytes_read += bytes_read_since_last_ui_update;
-                        if bytes_read > requested_file.size {
-                            error!("Downloading file is bigger than expected!");
-                        }
-
-                        debug!(
-                            "Read {} bytes - {} of {}",
-                            bytes_read_since_last_ui_update, bytes_read, requested_file.size
-                        );
-                        bytes_read_since_last_ui_update = 0;
-                        last_ui_update = Instant::now();
-
-                        if event_broadcaster
-                            .send(UiEvent::Download(DownloadEvent {
-                                request_id: id,
-                                path: associated_request.path.clone(),
-                                peer: peer_info.clone(),
-                                download_info: DownloadInfo::Downloading {
-                                    path: requested_file.path.clone(),
-                                    bytes_read,
-                                    total_bytes_read,
-                                    speed: speedometer.measure().try_into().unwrap_or_default(),
-                                },
-                            }))
-                            .is_err()
-                        {
-                            warn!(
-                                "No UI listeners for download progress on {}",
-                                requested_file.path
-                            );
-                        };
-                    }
-                }
-                Ok(None) => {
-                    debug!("Stream ended");
-                    bytes_read += bytes_read_since_last_ui_update;
-                    final_speed = speedometer.measure().try_into().unwrap_or_default();
-                    break;
-                }
-                Err(error) => {
-                    error!("Got error {error:?}");
-                    bytes_read += bytes_read_since_last_ui_update;
-                    final_speed = speedometer.measure().try_into().unwrap_or_default();
-                    break;
-                }
-            }
+    let report_progress = |bytes_read, speed| {
+        if event_broadcaster
+            .send(UiEvent::Download(DownloadEvent {
+                request_id: id,
+                peer: peer_info.clone(),
+                path: associated_request.path.clone(),
+                download_info: DownloadInfo::Downloading {
+                    path: requested_file.path.clone(),
+                    bytes_read,
+                    total_bytes_read: progress_request + bytes_read,
+                    speed,
+                },
+            }))
+            .is_err()
+        {
+            warn!(
+                "No UI listeners for download progress on {}",
+                requested_file.path
+            );
         }
-    }
-    // Send a final update to give the UI an accurate report on bytes downloaded
-    if event_broadcaster
-        .send(UiEvent::Download(DownloadEvent {
-            request_id: id,
-            peer: peer_info.clone(),
-            path: associated_request.path.clone(),
-            download_info: DownloadInfo::Downloading {
-                path: requested_file.path.clone(),
-                bytes_read,
-                total_bytes_read,
-                speed: final_speed,
-            },
-        }))
-        .is_err()
-    {
-        warn!(
-            "No UI listeners for final download progress on {}",
-            requested_file.path
-        );
-    }
+    };
 
-    if bytes_read < requested_file.size {
+    let offset = start_offset.unwrap_or_default();
+    let mut speedometer = Speedometer::new(Duration::from_secs(5));
+    if start_offset != Some(requested_file.size) {
+        let recv = make_read_request(connection, requested_file, start_offset).await?;
+        let mut last_ui_update = Instant::now();
+        let mut last_reported = offset;
+        receive_file(
+            recv,
+            &mut file,
+            requested_file.size - offset,
+            |written, n| {
+                speedometer.entry(n);
+                let bytes_read = offset + written;
+                let elapsed = last_ui_update.elapsed();
+                if bytes_read == requested_file.size {
+                    return;
+                }
+                if (bytes_read - last_reported >= MIN_UI_UPDATE_BYTES
+                    && elapsed >= MIN_UI_UPDATE_INTERVAL)
+                    || elapsed >= MAX_UI_UPDATE_INTERVAL
+                {
+                    report_progress(
+                        bytes_read,
+                        speedometer.measure().try_into().unwrap_or_default(),
+                    );
+                    last_reported = bytes_read;
+                    last_ui_update = Instant::now();
+                }
+            },
+        )
+        .await?;
+    }
+    let actual = file.metadata().await?.len();
+    if actual != requested_file.size {
         return Err(anyhow!(
-            "Download incomplete - {} of {} bytes downloaded",
-            bytes_read,
+            "Expected {} bytes on disk, found {actual}",
             requested_file.size
         ));
     }
+    report_progress(actual, speedometer.measure().try_into().unwrap_or_default());
+    Ok(())
+}
+
+async fn receive_file(
+    mut recv: impl AsyncRead + Unpin,
+    file: &mut (impl AsyncWrite + Unpin),
+    expected: u64,
+    mut progress: impl FnMut(u64, usize),
+) -> anyhow::Result<()> {
+    let mut buf = [0; DOWNLOAD_BLOCK_SIZE];
+    let mut written = 0;
+    loop {
+        let n = recv.read(&mut buf).await?;
+        let remaining = expected - written;
+        if n == 0 && remaining == 0 {
+            break;
+        }
+        if n == 0 {
+            return Err(anyhow!(
+                "Download incomplete: received {written} of {expected} bytes"
+            ));
+        }
+        // Wait for clean EOF before writing the last block. Otherwise a reset or
+        // extra data could leave a full-length file that looks complete on retry.
+        if n as u64 > remaining || (n as u64 == remaining && recv.read(&mut [0]).await? != 0) {
+            return Err(anyhow!(
+                "Download exceeds expected length of {expected} bytes"
+            ));
+        }
+        file.write_all(&buf[..n]).await?;
+        written += n as u64;
+        progress(written, n);
+        if written == expected {
+            break;
+        }
+    }
+    file.flush().await?;
     Ok(())
 }
 
@@ -391,18 +373,10 @@ async fn setup_download(
     let metadata = file.metadata().await?;
     let existing_file_size = metadata.len();
 
-    let start_offset = if existing_file_size > size {
-        error!("Existing file is bigger than the remote source");
-        // Treat as already downloaded (don't clobber existing file)
-        // TODO probably should return an error here
-        Some(size)
-    } else {
-        match existing_file_size {
-            0 => None,
-            _ => Some(existing_file_size),
-        }
-    };
-
+    if existing_file_size > size {
+        return Err(anyhow!("Existing file is bigger than the remote source"));
+    }
+    let start_offset = (existing_file_size != 0).then_some(existing_file_size);
     Ok((file, start_offset))
 }
 
@@ -486,6 +460,89 @@ async fn reject_existing_symlink_or_directory(path: &Path) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn receive_file_handles_short_writes() {
+        let (mut writer, mut reader) = tokio::io::duplex(2);
+        let mut output = [0; 6];
+        let (result, read) = tokio::join!(
+            async move { receive_file(&b"abcdef"[..], &mut writer, 6, |_, _| {}).await },
+            reader.read_exact(&mut output),
+        );
+        result.unwrap();
+        read.unwrap();
+        assert_eq!(&output, b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn receive_file_checks_length_and_clean_eof() {
+        let mut output = Vec::new();
+        assert!(receive_file(&b"abc"[..], &mut output, 4, |_, _| {})
+            .await
+            .is_err());
+        assert_eq!(output, b"abc");
+        let extra = (&b"d"[..]).chain(&b"e"[..]);
+        assert!(receive_file(extra, &mut output, 1, |_, _| {})
+            .await
+            .is_err());
+        assert!(receive_file(&b"de"[..], &mut output, 1, |_, _| {})
+            .await
+            .is_err());
+        assert_eq!(output, b"abc");
+        receive_file(&b""[..], &mut output, 0, |_, _| {})
+            .await
+            .unwrap();
+        receive_file(&b"d"[..], &mut output, 1, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(output, b"abcd");
+    }
+
+    #[tokio::test]
+    async fn receive_file_propagates_read_errors_after_expected_bytes() {
+        struct Reset;
+        impl AsyncRead for Reset {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(ErrorKind::ConnectionReset.into()))
+            }
+        }
+        let mut output = Vec::new();
+        let input = (&b"abc"[..]).chain(Reset);
+        let err = receive_file(input, &mut output, 3, |_, _| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast::<std::io::Error>().unwrap().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn receive_file_propagates_write_and_flush_errors() {
+        let (mut writer, reader) = tokio::io::duplex(2);
+        drop(reader);
+        assert!(receive_file(&b"a"[..], &mut writer, 1, |_, _| {})
+            .await
+            .is_err());
+        let mut buffered = tokio::io::BufWriter::new(writer);
+        assert!(receive_file(&b"a"[..], &mut buffered, 1, |_, _| {})
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn setup_download_rejects_larger_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(setup_download(dir.path(), "file", 2).await.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"abc");
+    }
 
     #[test]
     fn safe_remote_relative_path_accepts_normal_relative_paths() {
