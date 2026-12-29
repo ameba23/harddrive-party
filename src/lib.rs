@@ -1052,6 +1052,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_read_returns_errors_before_streaming() {
+        let (alice, _bob, _alice_client, bob_client) =
+            setup_connected_peers(vec!["tests/test-data".to_string()]).await;
+        for (path, start, status) in [
+            ("test-data/missing", None, "404"),
+            ("test-data/subdir/anotherfile", Some(u64::MAX), "416"),
+        ] {
+            let result = bob_client
+                .read(
+                    alice.id,
+                    ReadQuery {
+                        path: path.into(),
+                        start,
+                        end: None,
+                    },
+                )
+                .await;
+            let err = result.err().expect("expected an HTTP error");
+            assert!(err.to_string().contains(status), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_read_propagates_reset_after_headers() {
+        let storage = TempDir::new().unwrap();
+        let share = storage.path().join("shared");
+        fs::create_dir(&share).await.unwrap();
+        let file = fs::File::create(share.join("large")).await.unwrap();
+        file.set_len(32 * 1024 * 1024).await.unwrap();
+        let (alice, _bob, _alice_client, bob_client) =
+            setup_connected_peers(vec![share.to_str().unwrap().into()]).await;
+        timeout(Duration::from_secs(10), async {
+            let mut body = bob_client
+                .read(
+                    alice.id,
+                    ReadQuery {
+                        path: "shared/large".into(),
+                        start: None,
+                        end: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!body.next().await.unwrap().unwrap().is_empty());
+            file.set_len(0).await.unwrap();
+            while let Some(chunk) = body.next().await {
+                if chunk.is_err() {
+                    return;
+                }
+            }
+            panic!("truncated HTTP response ended cleanly");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn ranged_read_returns_exact_requested_slice() {
         init_logger();
         let (alice, _bob, _alice_client, bob_client) =

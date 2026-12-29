@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    connections::rpc::read_reset,
     errors::UiServerErrorWrapper,
     peer::DOWNLOAD_BLOCK_SIZE,
     process_length_prefix,
@@ -298,25 +299,36 @@ pub async fn post_read(
     let request = Request::Read(read_query);
     let mut recv = shared_state.request(request, &peer_id).await?;
 
-    // TODO handle errors here
-    let (mut response_tx, response_rx) = mpsc::channel(256);
-    tokio::spawn(async move {
-        // This is 64kb - which could be too much for some HTTP clients
-        let mut buf: [u8; DOWNLOAD_BLOCK_SIZE] = [0; DOWNLOAD_BLOCK_SIZE];
-        let mut bytes_read: u64 = 0;
-
-        while let Ok(Some(n)) = recv.read(&mut buf).await {
-            bytes_read += n as u64;
-            debug!("Read {bytes_read} bytes");
-            if response_tx.send(buf[..n].to_vec()).await.is_err() {
-                warn!("Response channel closed - probably the UI client disconnected");
-                break;
+    // Wait for the first chunk so early resets can still set the HTTP status.
+    let first = match recv.read_chunk(DOWNLOAD_BLOCK_SIZE, true).await {
+        Ok(Some(chunk)) => chunk.bytes,
+        Ok(None) => return Ok((StatusCode::OK, Body::empty())),
+        Err(quinn::ReadError::Reset(code)) => {
+            let status = match code {
+                read_reset::FILE_NOT_FOUND => StatusCode::NOT_FOUND,
+                read_reset::INVALID_RANGE => StatusCode::RANGE_NOT_SATISFIABLE,
+                read_reset::FILE_CHANGED => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_GATEWAY,
             };
+            return Ok((status, Body::from(read_reset::reason(code))));
         }
-    });
-
-    let result_stream = response_rx.map(Ok::<_, UiServerErrorWrapper>);
-    Ok((StatusCode::OK, Body::from_stream(result_stream)))
+        Err(_) => return Ok((StatusCode::BAD_GATEWAY, Body::from("Peer read failed"))),
+    };
+    // Once headers are sent, surface a reset as a failed HTTP body.
+    let stream = async_stream::stream! {
+        yield Ok(first);
+        loop {
+            match recv.read_chunk(DOWNLOAD_BLOCK_SIZE, true).await {
+                Ok(Some(chunk)) => yield Ok(chunk.bytes),
+                Ok(None) => break,
+                Err(err) => {
+                    yield Err(err);
+                    break;
+                }
+            }
+        }
+    };
+    Ok((StatusCode::OK, Body::from_stream(stream)))
 }
 
 /// Gracefully shut down process

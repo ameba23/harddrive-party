@@ -110,7 +110,7 @@ impl DownloadRequest {
     /// Convert to a db entry for both 'by request_id' and 'by timestamp'
     ///
     /// key: `<request_id>` value: `<timestamp><total_size><peer_public_key><is_dir><requested_path>`
-    /// key: <timestamp> value: `<request_id>`
+    /// key: `<timestamp><request_id>` value: `<request_id>`
     fn to_db_key_value(&self) -> (KeyValue, KeyValue) {
         let path_buf = self.path.as_bytes();
 
@@ -129,7 +129,9 @@ impl DownloadRequest {
         value1.append(&mut path_buf.to_vec());
         let kv1 = (request_id_buf.to_vec(), value1);
 
-        let kv2 = (timestamp_secs_buf.to_vec(), request_id_buf.to_vec());
+        let mut time_key = timestamp_secs_buf.to_vec();
+        time_key.extend_from_slice(&request_id_buf);
+        let kv2 = (time_key, request_id_buf.to_vec());
         (kv1, kv2)
     }
 
@@ -203,32 +205,14 @@ pub struct RequestedFile {
 
 impl RequestedFile {
     /// Given a serialized wishlist db entry, make a [RequestedFile]
-    /// key: `<peer_public_key><timestamp><path>` value: `<request_id><size>`
+    /// key: `<peer_public_key><timestamp><request_id><path>` value: `<size>`
     fn from_db_key_value(key: Vec<u8>, value: Vec<u8>) -> Result<Self, DbError> {
-        if key.len() < 32 + 8 {
-            return Err(DbError::BadLength(
-                "Unexpected key length (should at least 40 bytes)".to_string(),
-            ));
+        if key.len() < 44 || value.len() != 8 {
+            return Err(DbError::BadLength("Invalid peer queue entry".into()));
         }
-        // TODO would it be useful to also return these?
-        // let peer_public_key: [u8; 32] = key[0..32].try_into()?;
-
-        // let timestamp_buf: [u8; 8] = key[32..32 + 8].try_into()?;
-        // let timestamp_secs = u64::from_be_bytes(timestamp_buf);
-        // let timestamp = Duration::from_secs(timestamp_secs);
-
-        let path = std::str::from_utf8(&key[32 + 8..])?.to_string();
-
-        if value.len() < 4 + 8 {
-            return Err(DbError::BadLength(
-                "Unexpected value length (should at least 12 bytes)".to_string(),
-            ));
-        }
-        let request_id_buf: [u8; 4] = value[0..4].try_into()?;
-        let request_id = u32::from_be_bytes(request_id_buf);
-
-        let size_buf: [u8; 8] = value[4..4 + 8].try_into()?;
-        let size = u64::from_be_bytes(size_buf);
+        let request_id = u32::from_be_bytes(key[40..44].try_into()?);
+        let path = std::str::from_utf8(&key[44..])?.to_string();
+        let size = u64::from_be_bytes(value.as_slice().try_into()?);
 
         Ok(Self {
             path,
@@ -277,24 +261,14 @@ impl RequestedFile {
         timestamp: Duration,
     ) -> (KeyValue, KeyValue) {
         let path_buf = self.path.as_bytes();
-        let mut key: Vec<u8> = Vec::with_capacity(32 + 8 + path_buf.len());
-        key.append(&mut peer_public_key.clone().to_vec());
-
-        let timestamp_secs = timestamp.as_secs();
-        let timestamp_secs_buf = timestamp_secs.to_be_bytes();
-        key.append(&mut timestamp_secs_buf.to_vec());
-
-        let path_clone = self.path.clone();
-        let path_buf = path_clone.as_bytes();
-        key.append(&mut path_buf.to_vec());
-
         let request_id_buf = self.request_id.to_be_bytes();
         let size_buf = self.size.to_be_bytes();
-
-        let mut value: [u8; 4 + 8] = [0u8; 4 + 8];
-        value[0..4].copy_from_slice(&request_id_buf);
-        value[4..4 + 8].copy_from_slice(&size_buf);
-        let kv1 = (key.to_vec(), value.to_vec());
+        let mut key = Vec::with_capacity(32 + 8 + 4 + path_buf.len());
+        key.extend_from_slice(&peer_public_key);
+        key.extend_from_slice(&timestamp.as_secs().to_be_bytes());
+        key.extend_from_slice(&request_id_buf);
+        key.extend_from_slice(path_buf);
+        let kv1 = (key, size_buf.to_vec());
 
         let mut key2: Vec<u8> = Vec::with_capacity(4 + path_buf.len());
         key2.append(&mut request_id_buf.to_vec());
@@ -326,7 +300,7 @@ pub struct WishList {
     /// key: `<request_id>` value: `<timestamp><total_size><peer_public_key><requested_path>`
     requests_by_request_id: sled::Tree,
     /// Requests by timestamp
-    /// key: `<timestamp>` value: `<request_id>`
+    /// key: `<timestamp><request_id>` value: `<request_id>`
     requests_by_timestamp: sled::Tree,
     /// Download progress for a particular request.
     /// This is only updated once per file
@@ -334,7 +308,7 @@ pub struct WishList {
     bytes_downloaded_by_request_id: sled::Tree,
     /// Requested files ordered by peer
     /// This is used by the peer handler to subscribe to incoming requests
-    /// key: `<peer_public_key><timestamp><path>` value: `<request_id><size>`
+    /// key: `<peer_public_key><timestamp><request_id><path>` value: `<size>`
     requested_files_by_peer: sled::Tree,
     /// Requested files ordered by request_id
     /// We dont store bytes downloaded for individual files - only bool whether or not they are
@@ -492,7 +466,9 @@ impl WishList {
             DownloadRequest::from_db_key_value(request_id.to_vec(), request_details.to_vec())?;
         let ((key, _value), (key2, value2)) = requested_file
             .to_db_key_value(download_request.peer_public_key, download_request.timestamp);
-        self.requested_files_by_peer.remove(key)?;
+        if self.requested_files_by_peer.remove(key)?.is_none() {
+            return Ok(false);
+        }
 
         // Update download progress
         let exisitng_bytes = self.get_download_progress_for_request(requested_file.request_id)?;
@@ -589,6 +565,42 @@ mod tests {
             decoded_request.timestamp.as_secs()
         );
         assert_eq!(dl_req.peer_public_key, decoded_request.peer_public_key);
+    }
+
+    #[tokio::test]
+    async fn same_second_requests_for_the_same_file_are_independent() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let wishlist = WishList::new(&db).unwrap();
+        let peer = [7; 32];
+        let mut expected = Vec::new();
+        for id in [2, 1] {
+            let mut request = DownloadRequest::new("music/song".into(), 10, id, peer, false);
+            request.timestamp = Duration::from_secs(123);
+            wishlist.add_request(&request).unwrap();
+            wishlist
+                .add_requested_file(&RequestedFile {
+                    path: request.path.clone(),
+                    size: 10,
+                    request_id: id,
+                    downloaded: false,
+                })
+                .unwrap();
+            expected.push(request.into_ui_download_request(0));
+        }
+        expected.reverse();
+        assert_eq!(
+            wishlist.requested().unwrap().flatten().collect::<Vec<_>>(),
+            expected
+        );
+        let mut first = wishlist.requests_for_peer(&peer).next().await.unwrap();
+        assert_eq!(first.request_id, 1);
+        assert_eq!(first.path, "music/song");
+        first.downloaded = true;
+        assert!(wishlist.file_completed(first).unwrap());
+        assert_eq!(wishlist.requested_files_by_peer.len(), 1);
+        let second = wishlist.requests_for_peer(&peer).next().await.unwrap();
+        assert_eq!(second.request_id, 2);
+        assert_eq!(wishlist.get_download_progress_for_request(2).unwrap(), 0);
     }
 
     #[tokio::test]
