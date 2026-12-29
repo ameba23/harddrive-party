@@ -160,7 +160,19 @@ async fn process_requests(
                 }
             }
             Err(e) => {
-                warn!("Error downloading {e:?}");
+                let reset = e
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|err| err.get_ref())
+                    .and_then(|err| err.downcast_ref::<quinn::ReadError>());
+                if let Some(quinn::ReadError::Reset(code)) = reset {
+                    warn!(
+                        "Error downloading {}: {} ({code})",
+                        request.path,
+                        crate::connections::rpc::read_reset::reason(*code)
+                    );
+                } else {
+                    warn!("Error downloading {}: {e:?}", request.path);
+                }
                 if let Some(reason) = connection.close_reason() {
                     debug!(
                         "Stopping request processing for {} after download error because the connection is closed: {}",

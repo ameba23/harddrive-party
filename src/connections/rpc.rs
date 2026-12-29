@@ -6,7 +6,7 @@ use crate::{
         known_peers::KnownPeers,
     },
     peer::Peer,
-    shares::{EntryParseError, Shares},
+    shares::{EntryParseError, ResolvePathError, Shares},
     ui_messages::{PeerInfo, UiEvent, UploadInfo},
     SharedState,
 };
@@ -26,7 +26,7 @@ use std::{
 use thiserror::Error;
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt},
+    io::{AsyncReadExt, AsyncSeekExt},
     sync::{broadcast, mpsc::Sender, Mutex},
 };
 
@@ -34,6 +34,26 @@ use super::{
     speedometer::{self, Speedometer},
     uploads::{self, UploadSender},
 };
+
+/// Application error codes for QUIC RESET_STREAM on file responses.
+pub(crate) mod read_reset {
+    use quinn::VarInt;
+
+    pub const FILE_NOT_FOUND: VarInt = VarInt::from_u32(1);
+    pub const INVALID_RANGE: VarInt = VarInt::from_u32(2);
+    pub const FILE_CHANGED: VarInt = VarInt::from_u32(3);
+    pub const IO_ERROR: VarInt = VarInt::from_u32(4);
+
+    pub fn reason(code: VarInt) -> &'static str {
+        match code {
+            FILE_NOT_FOUND => "remote file not found",
+            INVALID_RANGE => "invalid read range",
+            FILE_CHANGED => "remote file changed since indexing",
+            IO_ERROR => "remote I/O error",
+            _ => "unknown remote read error",
+        }
+    }
+}
 
 /// Number of bytes uploaded at a time
 const UPLOAD_BLOCK_SIZE: usize = 64 * 1024;
@@ -343,60 +363,80 @@ impl Uploader {
     }
 
     /// Upload a file portion
-    async fn do_read(&self, read_request: ReadRequest) -> Result<(), RpcError> {
-        // Possibly here we could adjust the block size based on conjestion
-        // by using output.write and checking the number of bytes written in one go
+    async fn do_read(&self, mut request: ReadRequest) -> Result<(), RpcError> {
+        match self.send_file(&mut request).await {
+            Ok(()) => Ok(request.output.finish()?),
+            Err(err) => {
+                let code = match err {
+                    RpcError::PathNotFound => read_reset::FILE_NOT_FOUND,
+                    RpcError::BadOffset => read_reset::INVALID_RANGE,
+                    RpcError::FileChanged => read_reset::FILE_CHANGED,
+                    _ => read_reset::IO_ERROR,
+                };
+                // The requester may already have canceled the stream.
+                let _ = request.output.reset(code);
+                Err(err)
+            }
+        }
+    }
 
+    async fn send_file(&self, request: &mut ReadRequest) -> Result<(), RpcError> {
         let ReadRequest {
             path,
             start,
             end,
-            mut output,
+            output,
             requester,
-        } = read_request;
-        match self.get_file_portion(path.clone(), start, end).await {
-            Ok((file, size)) => {
-                // TODO output.write success header
-                // io::copy(&mut Box::into_pin(file), &mut output).await?;
-                let mut buf: [u8; UPLOAD_BLOCK_SIZE] = [0; UPLOAD_BLOCK_SIZE];
-                let mut file = Box::into_pin(file);
-                let mut bytes_read: u64 = start.unwrap_or(0);
-                let mut bytes_read_since_last_ui_update: u64 = 0;
-                let mut last_ui_update = Instant::now();
-                let mut speedometer = Speedometer::new(speedometer::WINDOW_SIZE);
-                while let Ok(n) = file.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    bytes_read += n as u64;
-                    bytes_read_since_last_ui_update += n as u64;
-                    speedometer.entry(n);
+        } = request;
+        let (resolved_path, size) =
+            self.shares
+                .resolve_path(path.clone())
+                .map_err(|err| match err {
+                    ResolvePathError::FileNotFound => RpcError::PathNotFound,
+                    _ => RpcError::DbError,
+                })?;
+        let start = start.unwrap_or(0);
+        let end = end.unwrap_or(size);
+        if start > end || end > size {
+            return Err(RpcError::BadOffset);
+        }
+        let mut file = fs::File::open(resolved_path)
+            .await
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => RpcError::PathNotFound,
+                _ => RpcError::ReadError(err),
+            })?;
+        if file.metadata().await?.len() != size {
+            return Err(RpcError::FileChanged);
+        }
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut file = file.take(end - start);
+        let mut buf: [u8; UPLOAD_BLOCK_SIZE] = [0; UPLOAD_BLOCK_SIZE];
 
-                    let elapsed = last_ui_update.elapsed();
-                    let should_emit = (bytes_read_since_last_ui_update
-                        >= MIN_UPLOAD_UI_UPDATE_BYTES
-                        && elapsed >= MIN_UPLOAD_UI_UPDATE_INTERVAL)
-                        || elapsed >= MAX_UPLOAD_UI_UPDATE_INTERVAL;
-                    if should_emit {
-                        bytes_read_since_last_ui_update = 0;
-                        last_ui_update = Instant::now();
-                        if self
-                            .event_broadcaster
-                            .send(UiEvent::Uploaded(UploadInfo {
-                                path: path.clone(),
-                                bytes_read,
-                                total_size: size,
-                                speed: speedometer.measure(),
-                                peer: requester.clone(),
-                            }))
-                            .is_err()
-                        {
-                            warn!("Ui response channel closed");
-                        };
-                    }
-                    output.write_all(&buf[..n]).await?;
-                    debug!("Uploaded {bytes_read} bytes of {size}");
+        let mut bytes_read: u64 = start;
+        let mut bytes_read_since_last_ui_update: u64 = 0;
+        let mut last_ui_update = Instant::now();
+        let mut speedometer = Speedometer::new(speedometer::WINDOW_SIZE);
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                if bytes_read != end {
+                    return Err(RpcError::FileChanged);
                 }
+                break;
+            }
+
+            bytes_read += n as u64;
+            bytes_read_since_last_ui_update += n as u64;
+            speedometer.entry(n);
+
+            let elapsed = last_ui_update.elapsed();
+            let should_emit = (bytes_read_since_last_ui_update >= MIN_UPLOAD_UI_UPDATE_BYTES
+                && elapsed >= MIN_UPLOAD_UI_UPDATE_INTERVAL)
+                || elapsed >= MAX_UPLOAD_UI_UPDATE_INTERVAL;
+            if should_emit {
+                bytes_read_since_last_ui_update = 0;
+                last_ui_update = Instant::now();
                 if self
                     .event_broadcaster
                     .send(UiEvent::Uploaded(UploadInfo {
@@ -404,80 +444,32 @@ impl Uploader {
                         bytes_read,
                         total_size: size,
                         speed: speedometer.measure(),
-                        peer: requester,
+                        peer: requester.clone(),
                     }))
                     .is_err()
                 {
                     warn!("Ui response channel closed");
                 };
-                output.finish()?;
-                Ok(())
             }
-            Err(rpc_error) => send_read_error(rpc_error, output).await,
+            output.write_all(&buf[..n]).await?;
+            debug!("Uploaded {bytes_read} bytes of {size}");
         }
+        if self
+            .event_broadcaster
+            .send(UiEvent::Uploaded(UploadInfo {
+                path: path.clone(),
+                bytes_read,
+                total_size: size,
+                speed: speedometer.measure(),
+                peer: requester.clone(),
+            }))
+            .is_err()
+        {
+            warn!("Ui response channel closed");
+        };
+
+        Ok(())
     }
-    // This is what write_all does internally:
-    // loop {
-    //     if this.buf.is_empty() {
-    //         return Poll::Ready(Ok(()));
-    //     }
-    //     let buf = this.buf;
-    //     let n = ready!(this.stream.execute_poll(cx, |s| s.write(buf)))?;
-    //     this.buf = &this.buf[n..];
-    // }
-
-    /// Get the potion of the file we want to upload
-    async fn get_file_portion(
-        &self,
-        path: String,
-        start: Option<u64>,
-        end: Option<u64>,
-    ) -> Result<(Box<dyn AsyncRead + Send>, u64), RpcError> {
-        let start = start.unwrap_or(0);
-
-        if let Some(end_offset) = end {
-            if start > end_offset {
-                return Err(RpcError::BadOffset);
-            }
-        }
-
-        match self.shares.resolve_path(path) {
-            Ok((resolved_path, size)) => match fs::File::open(resolved_path).await {
-                Ok(mut file) => {
-                    // Check file size matches what we have in the db
-                    let metadata = file.metadata().await?;
-                    let size_on_disk = metadata.len();
-                    if size_on_disk != size {
-                        error!("File size does not match that from db!");
-                    }
-
-                    // Seek to start point
-                    file.seek(std::io::SeekFrom::Start(start))
-                        .await
-                        .map_err(|_| RpcError::BadOffset)?;
-
-                    // If an endpoint is specified, only read until endpoint
-                    match end {
-                        Some(endpoint) => Ok((Box::new(file.take(endpoint - start)), size)),
-                        None => Ok((Box::new(file), size)),
-                    }
-                }
-                Err(_) => Err(RpcError::PathNotFound),
-            },
-            Err(_) => Err(RpcError::PathNotFound),
-        }
-    }
-}
-
-/// Respond with an error to a read query
-// The issue here is that this is indistinguishable from actual output
-// A solution might be to send a fixed length error code, and only parse it in the case that the
-// stream ended prematurely
-async fn send_read_error(error: RpcError, mut output: quinn::SendStream) -> Result<(), RpcError> {
-    // TODO send serialised version of the error
-    output.write_all(&[0]).await?;
-    output.finish()?;
-    Err(error)
 }
 
 /// Send an error response to an LS query
@@ -511,6 +503,8 @@ pub enum RpcError {
     PathNotFound,
     #[error("Bad offset")]
     BadOffset,
+    #[error("File changed since indexing")]
+    FileChanged,
     #[error("Read error")]
     ReadError(#[from] std::io::Error),
     #[error("Write error")]
@@ -555,6 +549,8 @@ mod upload_tests {
             let large = fs::File::create(share.join("large")).await.unwrap();
             large.set_len(1024 * 1024).await.unwrap();
             fs::write(share.join("small"), b"small").await.unwrap();
+            fs::write(share.join("zero"), [0]).await.unwrap();
+            fs::write(share.join("empty"), []).await.unwrap();
             let db = sled::Config::new().temporary(true).open().unwrap();
             let shares = Shares::new(db, vec![share.to_str().unwrap().into()])
                 .await
@@ -632,6 +628,68 @@ mod upload_tests {
             },
             recv,
         )
+    }
+
+    #[tokio::test]
+    async fn read_failures_reset_only_the_requested_stream() {
+        let fixture = Fixture::new().await;
+        let (_endpoint, client, server) = fixture.connect().await;
+        let share = fixture._storage.path().join("shared");
+        fs::remove_file(share.join("small")).await.unwrap();
+        fs::write(share.join("large"), b"changed").await.unwrap();
+        for (path, start, end, code) in [
+            ("shared/missing", None, None, read_reset::FILE_NOT_FOUND),
+            ("shared/small", None, None, read_reset::FILE_NOT_FOUND),
+            ("shared/large", None, None, read_reset::FILE_CHANGED),
+            ("shared/zero", Some(1), Some(0), read_reset::INVALID_RANGE),
+            ("shared/zero", None, Some(2), read_reset::INVALID_RANGE),
+        ] {
+            let (mut req, mut recv) = request(&client, &server, PEER_A, path).await;
+            req.start = start;
+            req.end = end;
+            fixture.uploader.upload(req).await.unwrap_err();
+            assert_eq!(
+                recv.read(&mut [0; 8]).await,
+                Err(quinn::ReadError::Reset(code))
+            );
+        }
+        for (path, expected) in [("shared/zero", &[0][..]), ("shared/empty", &[][..])] {
+            let (req, mut recv) = request(&client, &server, PEER_A, path).await;
+            fixture.uploader.upload(req).await.unwrap();
+            assert_eq!(recv.read_to_end(8).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn truncating_an_active_upload_resets_the_stream() {
+        timeout(Duration::from_secs(10), async {
+            let fixture = Fixture::new().await;
+            let (_endpoint, client, server) = fixture.connect().await;
+            let (req, mut recv) = request(&client, &server, PEER_A, "shared/large").await;
+            let uploader = fixture.uploader.clone();
+            let task = tokio::spawn(async move { uploader.upload(req).await });
+            // The receive window is smaller than the file, so the sender is still active.
+            recv.read_exact(&mut [0; 1]).await.unwrap();
+            fs::write(fixture._storage.path().join("shared/large"), [])
+                .await
+                .unwrap();
+            let mut buf = [0; 8192];
+            loop {
+                match recv.read(&mut buf).await {
+                    Ok(Some(_)) => continue,
+                    result => {
+                        assert_eq!(
+                            result,
+                            Err(quinn::ReadError::Reset(read_reset::FILE_CHANGED))
+                        );
+                        break;
+                    }
+                }
+            }
+            assert!(matches!(task.await.unwrap(), Err(RpcError::FileChanged)));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
