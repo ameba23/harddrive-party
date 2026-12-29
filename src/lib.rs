@@ -58,7 +58,7 @@ pub mod subtree_names {
     pub const REQUESTED_FILES_BY_REQUEST_ID: &[u8; 1] = b"C";
     /// Legacy, name-keyed peer records. Kept untouched and deliberately ignored.
     pub const KNOWN_PEERS_LEGACY: &[u8; 1] = b"k";
-    pub const KNOWN_PEERS_V1: &[u8; 2] = b"k1";
+    pub const KNOWN_PEERS_V2: &[u8; 2] = b"k2";
 }
 
 /// Shared state used by both the peer connections and user interface server
@@ -66,7 +66,7 @@ pub mod subtree_names {
 pub struct SharedState {
     /// A map of canonical public-key IDs to active peer connections.
     pub peers: Arc<Mutex<HashMap<PeerId, Peer>>>,
-    /// Persistent connection details keyed by exact public key.
+    /// Persistent connection details keyed by peer ID.
     pub known_peers: KnownPeers,
     /// The index of shared files
     pub shares: Shares,
@@ -78,7 +78,7 @@ pub struct SharedState {
     peer_announce_tx: Sender<PeerConnect>,
     /// Download directory
     pub download_dir: PathBuf,
-    /// A name derived from our public key
+    /// A name derived from our peer ID
     pub name: String,
     /// Our canonical public-key identity.
     pub id: PeerId,
@@ -199,7 +199,7 @@ impl SharedState {
             )
             .into());
         }
-        let peer_id = announce_address.public_key;
+        let peer_id = announce_address.peer_id;
         let discovery_method = DiscoveryMethod::Direct;
 
         let (response_tx, response_rx) = oneshot::channel();
@@ -258,10 +258,10 @@ impl SharedState {
 
         let recv = self.request(ls_request, &peer_path.peer.id).await?;
 
-        let peer_public_key = {
+        let peer_id = {
             let peers = self.peers.lock().await;
             match peers.get(&peer_path.peer.id) {
-                Some(peer) => peer.public_key,
+                Some(peer) => peer.peer_id,
                 None => {
                     warn!("Handling request to download a file from a peer who is not connected");
                     return Err(
@@ -302,7 +302,7 @@ impl SharedState {
                             entry.name.clone(),
                             entry.size,
                             id,
-                            peer_public_key.into_bytes(),
+                            peer_id.into_bytes(),
                             entry.is_dir,
                         )) {
                             error!("Cannot add download request {err:?}");
@@ -795,7 +795,8 @@ mod tests {
                 wire_messages::PeerConnectionDetails::NoNat("203.0.113.88:7088".parse().unwrap()),
                 None,
             ),
-            signature: [0; 64],
+            public_key: vec![],
+            signature: vec![],
         };
         assert!(!forged.verify());
 
@@ -916,7 +917,7 @@ mod tests {
             .connect_to_peer(unreachable_peer.clone())
             .await
             .unwrap();
-        wait_for_pending_outbound_presence(&alice, unreachable_peer.public_key, true).await;
+        wait_for_pending_outbound_presence(&alice, unreachable_peer.peer_id, true).await;
 
         alice
             .connect_to_peer(unreachable_peer.clone())
@@ -935,7 +936,7 @@ mod tests {
             "expected only one pending outbound connect task after duplicate announcements"
         );
         assert!(
-            pending.contains(&unreachable_peer.public_key),
+            pending.contains(&unreachable_peer.peer_id),
             "expected duplicate announcements to keep exactly one pending outbound connect"
         );
     }

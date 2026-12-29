@@ -70,7 +70,7 @@ impl PeerDiscovery {
     pub async fn new(
         // Whether to use mDNS
         use_mdns: bool,
-        public_key: PeerId,
+        peer_id: PeerId,
         peers: Arc<Mutex<HashMap<PeerId, Peer>>>,
         local_addr: Option<SocketAddr>,
         last_used_port: Option<u16>,
@@ -169,7 +169,7 @@ impl PeerDiscovery {
         let addr = socket.local_addr()?;
 
         // Id is used as an identifier for MDNS services
-        let id = hex::encode(public_key.as_bytes());
+        let id = hex::encode(peer_id.as_bytes());
         let known_peers = KnownPeers::new(known_peers_db);
 
         let socket_option = match local_connection_details {
@@ -183,11 +183,8 @@ impl PeerDiscovery {
             None => None,
         };
 
-        let announce_address = AnnounceAddress::new(
-            public_key,
-            local_connection_details,
-            ipv6_connection_details,
-        );
+        let announce_address =
+            AnnounceAddress::new(peer_id, local_connection_details, ipv6_connection_details);
 
         // Only use MDNS if we are on a local network
         let _mdns_server = if use_mdns && is_private(local_addr.ip()) {
@@ -248,7 +245,7 @@ impl PeerDiscovery {
                     info!(
                         "Finished handling {:?} peer announcement for {}",
                         discovery_method,
-                        PeerInfo::from_id(peer_connect.announce_address.public_key).name
+                        PeerInfo::from_id(peer_connect.announce_address.peer_id).name
                     );
                 }
             }
@@ -273,7 +270,7 @@ impl PeerDiscovery {
     /// Decide whether to use client verification based on our NAT type
     ///
     /// If we are not behind NAT we allow connections without needing to
-    /// know their announce address (containing public key) up front
+    /// know their announce address (containing the peer ID) up front
     pub fn use_client_verification_on_ipv4(&self) -> bool {
         !self.announce_address.has_ipv4_without_nat()
     }
@@ -314,7 +311,7 @@ pub async fn handle_peer_announcement(
         discovery_method, our_announce_address, their_announce_address,
     );
     // Check it is not ourself
-    if our_announce_address.public_key == their_announce_address.public_key {
+    if our_announce_address.peer_id == their_announce_address.peer_id {
         return Err(UiServerError::PeerDiscovery("Cannot connect to ourself".to_string()).into());
     }
 
@@ -325,7 +322,7 @@ pub async fn handle_peer_announcement(
     if peers
         .lock()
         .await
-        .contains_key(&their_announce_address.public_key)
+        .contains_key(&their_announce_address.peer_id)
     {
         return Err(
             UiServerError::PeerDiscovery("Already connected to this peer".to_string()).into(),
@@ -347,7 +344,7 @@ pub async fn handle_peer_announcement(
             // We connect to them
             info!(
                 "Peer announcement resolved to outgoing connection: peer={} addr={} via {:?}",
-                PeerInfo::from_id(discovered_peer.announce_address.public_key).name,
+                PeerInfo::from_id(discovered_peer.announce_address.peer_id).name,
                 discovered_peer.socket_address,
                 discovered_peer.discovery_method
             );
@@ -359,7 +356,7 @@ pub async fn handle_peer_announcement(
         (None, socket_address) => {
             info!(
                 "Peer announcement resolved to waiting for incoming connection: peer={} expected_remote_addr={}",
-                PeerInfo::from_id(their_announce_address.public_key).name, socket_address
+                PeerInfo::from_id(their_announce_address.peer_id).name, socket_address
             );
             // TODO should we clear poison here?
             // They connect to us
@@ -405,7 +402,7 @@ pub async fn handle_peer(
             Err(err) if can_use_v4 => {
                 warn!(
                     "IPv6 connection attempt for {} failed, falling back to IPv4: {err}",
-                    PeerInfo::from_id(remote_announce_address.public_key).name
+                    PeerInfo::from_id(remote_announce_address.peer_id).name
                 );
             }
             Err(err) => return Err(err),
@@ -439,7 +436,7 @@ pub async fn handle_connection_candidate(
     match remote {
         PeerConnectionDetails::Symmetric(remote_ip) => match local {
             PeerConnectionDetails::Symmetric(_) => {
-                let peer_name = PeerInfo::from_id(announce_address.public_key).name;
+                let peer_name = PeerInfo::from_id(announce_address.peer_id).name;
                 info!(
                     "Starting birthday-paradox symmetric side: peer={} remote_ip={}",
                     peer_name, remote_ip
@@ -463,13 +460,13 @@ pub async fn handle_connection_candidate(
                 Some(mut puncher) => {
                     info!(
                         "Starting asymmetric->symmetric hole punch: remote_peer={} remote_ip={}",
-                        PeerInfo::from_id(announce_address.public_key).name,
+                        PeerInfo::from_id(announce_address.peer_id).name,
                         remote_ip
                     );
                     let socket_address = puncher.hole_punch_peer_without_port(*remote_ip).await?;
                     info!(
                         "Asymmetric->symmetric hole punch found remote sender for {} at {}",
-                        PeerInfo::from_id(announce_address.public_key).name,
+                        PeerInfo::from_id(announce_address.peer_id).name,
                         socket_address
                     );
                     // Wait for them to connect to us
@@ -494,17 +491,17 @@ pub async fn handle_connection_candidate(
                             if our_socket_address.ip() != socket_address.ip() {
                                 info!(
                                     "Starting asymmetric->asymmetric hole punch: peer={} local_public_addr={} remote_public_addr={}",
-                                    PeerInfo::from_id(announce_address.public_key).name, our_socket_address, socket_address
+                                    PeerInfo::from_id(announce_address.peer_id).name, our_socket_address, socket_address
                                 );
                                 puncher.hole_punch_peer(*socket_address).await?;
                                 info!(
                                     "Asymmetric->asymmetric hole punch completed for peer={} remote_public_addr={}",
-                                    PeerInfo::from_id(announce_address.public_key).name, socket_address
+                                    PeerInfo::from_id(announce_address.peer_id).name, socket_address
                                 );
                             } else {
                                 info!(
                                     "Skipping hole punch for peer={} because both peers share public IP {}",
-                                    PeerInfo::from_id(announce_address.public_key).name,
+                                    PeerInfo::from_id(announce_address.peer_id).name,
                                     our_socket_address.ip()
                                 );
                             }
@@ -533,13 +530,13 @@ pub async fn handle_connection_candidate(
                 PeerConnectionDetails::Symmetric(_) => {
                     info!(
                         "Starting birthday-paradox hard side: peer={} target_addr={}",
-                        PeerInfo::from_id(announce_address.public_key).name,
+                        PeerInfo::from_id(announce_address.peer_id).name,
                         socket_address
                     );
                     let (socket, socket_address) = birthday_hard_side(*socket_address).await?;
                     info!(
                         "Birthday-paradox hard side obtained socket for peer={} target_addr={}",
-                        PeerInfo::from_id(announce_address.public_key).name,
+                        PeerInfo::from_id(announce_address.peer_id).name,
                         socket_address
                     );
                     Ok((
@@ -652,14 +649,14 @@ mod tests {
         let storage = TempDir::new().unwrap();
         let db = sled::open(storage.path()).unwrap();
         let known_peers = KnownPeers::new(db.open_tree(b"known").unwrap());
-        let public_key = PeerId::new([7; 32]);
+        let peer_id = PeerId::new([7; 32]);
         let ours = AnnounceAddress::new(
-            public_key,
+            peer_id,
             PeerConnectionDetails::NoNat("127.0.0.1:1000".parse().unwrap()),
             None,
         );
         let reflected_old_address = AnnounceAddress::new(
-            public_key,
+            peer_id,
             PeerConnectionDetails::NoNat("127.0.0.1:2000".parse().unwrap()),
             None,
         );
@@ -680,7 +677,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("Cannot connect to ourself"));
-        assert!(!known_peers.has(&public_key));
+        assert!(!known_peers.has(&peer_id));
     }
 
     #[test]

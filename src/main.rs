@@ -387,12 +387,12 @@ async fn main() -> anyhow::Result<()> {
             while let Some(event) = event_stream.next().await {
                 match event? {
                     UiEvent::PeerConnected { peer }
-                        if announce_address_parsed.public_key == peer.id =>
+                        if announce_address_parsed.peer_id == peer.id =>
                     {
                         break;
                     }
                     UiEvent::PeerConnectionFailed { peer, error }
-                        if announce_address_parsed.public_key == peer.id =>
+                        if announce_address_parsed.peer_id == peer.id =>
                     {
                         return Err(anyhow!("{error}"));
                     }

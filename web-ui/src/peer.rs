@@ -194,7 +194,7 @@ pub fn Peers(
             .filter(|announce_address| {
                 !connected
                     .iter()
-                    .any(|peer| peer.id == announce_address.public_key)
+                    .any(|peer| peer.id == announce_address.peer_id)
                     && !pending.contains(&announce_address.to_string())
             })
             .collect::<Vec<_>>()
@@ -445,10 +445,10 @@ mod tests {
         let known_text = known_list.text_content().unwrap_or_default();
         let all_text = host.text_content().unwrap_or_default();
 
-        assert!(known_text.contains(&PeerInfo::from_id(test_address(2).public_key).name));
-        assert!(known_text.contains(&PeerInfo::from_id(test_address(3).public_key).name));
-        assert!(!known_text.contains(&PeerInfo::from_id(test_address(1).public_key).name));
-        assert!(all_text.contains(&PeerInfo::from_id(test_address(1).public_key).name));
+        assert!(known_text.contains(&PeerInfo::from_id(test_address(2).peer_id).name));
+        assert!(known_text.contains(&PeerInfo::from_id(test_address(3).peer_id).name));
+        assert!(!known_text.contains(&PeerInfo::from_id(test_address(1).peer_id).name));
+        assert!(all_text.contains(&PeerInfo::from_id(test_address(1).peer_id).name));
 
         drop(handle);
         host.remove();

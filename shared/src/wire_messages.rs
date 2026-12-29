@@ -1,9 +1,9 @@
 //! Wire messages for communicating with other Peers
 pub use crate::announce_address::{AnnounceAddress, PeerConnectionDetails};
 use crate::{codec, PeerId};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(feature = "native")]
+use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING};
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 use thiserror::Error;
 
 // TODO read error
@@ -74,11 +74,11 @@ pub enum LsResponseError {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Hash)]
 pub struct AnnouncePeer {
     pub announce_address: AnnounceAddress,
-    #[serde(with = "BigArray")]
-    pub signature: [u8; 64],
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
-pub const ANNOUNCE_PEER_DOMAIN: &[u8] = b"harddrive-party-v1:announce-peer\0";
+pub const ANNOUNCE_PEER_DOMAIN: &[u8] = b"harddrive-party-v2:announce-peer\0";
 
 impl AnnouncePeer {
     pub fn signing_bytes(
@@ -91,43 +91,51 @@ impl AnnouncePeer {
         Ok(message)
     }
 
+    #[cfg(feature = "native")]
     pub fn verify(&self) -> bool {
-        let Ok(key) = VerifyingKey::from_bytes(self.announce_address.public_key.as_bytes()) else {
+        if self.public_key.len() != ML_DSA_65_SIGNING.public_key_len()
+            || self.signature.len() != ML_DSA_65_SIGNING.signature_len()
+            || PeerId::from_public_key(&self.public_key) != self.peer_id()
+        {
             return false;
-        };
+        }
+        let key = UnparsedPublicKey::new(&ML_DSA_65, &self.public_key);
         let Ok(message) = Self::signing_bytes(&self.announce_address) else {
             return false;
         };
-        key.verify(&message, &Signature::from_bytes(&self.signature))
-            .is_ok()
+        key.verify(&message, &self.signature).is_ok()
     }
 
     pub fn peer_id(&self) -> PeerId {
-        self.announce_address.public_key
+        self.announce_address.peer_id
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod announce_tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair};
 
-    fn signed(address: AnnounceAddress, key: &SigningKey) -> AnnouncePeer {
-        let signature = key
-            .sign(&AnnouncePeer::signing_bytes(&address).unwrap())
-            .to_bytes();
+    fn signed(address: AnnounceAddress, key: &PqdsaKeyPair) -> AnnouncePeer {
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        key.sign(
+            &AnnouncePeer::signing_bytes(&address).unwrap(),
+            &mut signature,
+        )
+        .unwrap();
         AnnouncePeer {
             announce_address: address,
+            public_key: key.public_key().as_ref().to_vec(),
             signature,
         }
     }
 
     #[test]
     fn verifies_and_rejects_tampering_wrong_key_and_missing_domain() {
-        let key = SigningKey::from_bytes(&[3; 32]);
-        let other_key = SigningKey::from_bytes(&[4; 32]);
+        let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let other_key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
         let address = AnnounceAddress::new(
-            PeerId::new(key.verifying_key().to_bytes()),
+            PeerId::from_public_key(key.public_key().as_ref()),
             PeerConnectionDetails::NoNat("127.0.0.1:4000".parse().unwrap()),
             Some(PeerConnectionDetails::NoNat("[::1]:4000".parse().unwrap())),
         );
@@ -136,7 +144,7 @@ mod announce_tests {
 
         let mut changed_address = announcement.clone();
         changed_address.announce_address = AnnounceAddress::new(
-            address.public_key,
+            address.peer_id,
             PeerConnectionDetails::NoNat("127.0.0.1:4000".parse().unwrap()),
             Some(PeerConnectionDetails::NoNat("[::1]:4001".parse().unwrap())),
         );
@@ -147,28 +155,26 @@ mod announce_tests {
         assert!(!changed_signature.verify());
 
         let wrong_key_address = AnnounceAddress::from_candidates(
-            PeerId::new(other_key.verifying_key().to_bytes()),
+            PeerId::from_public_key(other_key.public_key().as_ref()),
             address.connection_candidates().to_vec(),
         );
-        assert!(!AnnouncePeer {
-            announce_address: wrong_key_address,
-            signature: announcement.signature,
-        }
-        .verify());
+        // A valid signature cannot claim another key's peer ID.
+        assert!(!signed(wrong_key_address, &key).verify());
 
-        let no_domain_signature = key.sign(&codec::serialize(&address).unwrap()).to_bytes();
-        assert!(!AnnouncePeer {
-            announce_address: address,
-            signature: no_domain_signature,
-        }
-        .verify());
+        let mut no_domain = announcement;
+        key.sign(
+            &codec::serialize(&address).unwrap(),
+            &mut no_domain.signature,
+        )
+        .unwrap();
+        assert!(!no_domain.verify());
     }
 
     #[test]
     fn truncated_signature_cannot_deserialize() {
-        let key = SigningKey::from_bytes(&[8; 32]);
+        let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
         let address = AnnounceAddress::new(
-            PeerId::new(key.verifying_key().to_bytes()),
+            PeerId::from_public_key(key.public_key().as_ref()),
             PeerConnectionDetails::Symmetric("127.0.0.1".parse().unwrap()),
             None,
         );

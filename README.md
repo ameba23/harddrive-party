@@ -70,7 +70,7 @@ Global options:
 - `--ui-address <URL>` (default `http://127.0.0.1:3030`) sets where `start` serves the UI and where other commands reach it.
 - `--verbose` to enable debug logging (`harddrive_party=debug`).
 
-In CLI commands that take a peer selector, use the public key (43 characters of URL-safe, unpadded base64) or the exact, case-sensitive display name if it identifies a single peer. The `connect` command takes the complete announce address.
+In CLI commands that take a peer selector, use the peer ID (43 characters of URL-safe, unpadded base64) or the exact, case-sensitive display name if it identifies a single peer. The `connect` command takes the complete announce address.
 
 Send your 'announce address' to someone you want to connect to (using some external messaging system).
 
@@ -91,8 +91,8 @@ Shared directories can also be added or removed at runtime from the 'Shares' tab
 ### Peer discovery
 
 There are 3 methods of peer discovery:
-- Manual connections by entering an announce address in the UI or passing it to `connect`. It contains the peer's Ed25519 public key and its connection candidates. Each candidate contains an IP address, a NAT type, and a port when one can be advertised.
-- 'Gossiped' connections by which peers who are already connected can pass on the details of others they are also connected to. These contain a signature to ensure the peer intended for their details to be gossiped and that the public key matches the connection details.
+- Manual connections by entering an announce address in the UI or passing it to `connect`. The `v2:` address contains the peer's 32-byte ID and its connection candidates. Each candidate contains an IP address, a NAT type, and a port when one can be advertised.
+- 'Gossiped' connections by which peers who are already connected can pass on the details of others they are also connected to. Each announcement carries the full ML-DSA-65 public key and a signature over the address. Recipients check that the key hashes to the advertised peer ID and verify the signature before relaying it.
 - [Multicast DNS](https://en.wikipedia.org/wiki/Multicast_DNS) is also used to find peers connected to the same local network.
 
 UDP hole-punching is used to connect peers who are behind a NAT or firewall.
@@ -105,7 +105,7 @@ Hole-punching between asymmetric and symmetric NATs, or between two symmetric NA
 
 ### Transport
 
-Peers connect to each other using [QUIC](https://en.wikipedia.org/wiki/QUIC), with client authentication using Ed25519. A QUIC stream is opened for each RPC request to a peer. There are three types of wire message:
+Peers connect to each other using [QUIC](https://en.wikipedia.org/wiki/QUIC), with mutual TLS 1.3 authentication using self-signed ML-DSA-65 certificates. Both peers must support hybrid X25519MLKEM768 key exchange. Connections fail if either peer offers only classical key exchange. A QUIC stream is opened for each RPC request to a peer. There are three types of wire message:
 
 - `Ls` - for querying the shared file index (with a sub-path, optional search term, and recursive/non-recursive mode).
 - `Read` - for downloading a file, or portion of a file.
@@ -142,7 +142,9 @@ Most `/api/*` payloads use the bincode wire format rather than JSON (see [`share
 
 ### Peer identity and names
 
-A peer is identified by its Ed25519 public key. The UI displays an adjective-and-animal name derived from that key, such as `PersianChinchilla`.
+A peer ID is the SHA-256 hash of the raw ML-DSA-65 public key. The UI derives an adjective-and-animal name from that ID, such as `PersianChinchilla`.
+
+On the first v2 startup, the app generates a new identity and keeps the previous Ed25519 credentials and known peers in separate storage. Peer IDs and display names change. Upgrade both peers and exchange new invites. Downloads queued against old IDs need to be requested again.
 
 ## Logging
 
