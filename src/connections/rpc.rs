@@ -542,7 +542,6 @@ mod upload_tests {
 
     impl Fixture {
         async fn new() -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let storage = TempDir::new().unwrap();
             let share = storage.path().join("shared");
             fs::create_dir(&share).await.unwrap();

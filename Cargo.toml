@@ -23,11 +23,11 @@ thiserror = "1.0.37"
 log = "0.4.17"
 env_logger = "0.10.0"
 rand = "0.8.5"
-quinn = "0.11.9"
-quinn-udp = "0.5.14"
+quinn = "0.11.12"
+quinn-udp = "0.5.16"
 tokio = { version = "1.24.2", features = ["rt-multi-thread", "signal"] }
-rustls = { version = "0.23.5", features = ["ring"], default-features = false }
-rcgen = "0.10.0"
+rustls = { version = "0.23.49", features = ["ring"], default-features = false }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 clap = { version = "4.3.0", features = ["derive"] }
 colored = "2.0.0"
 mdns-sd = "0.20.1"
@@ -47,7 +47,7 @@ reqwest = { version = "0.12.15", default-features = false, features = [
   "stream",
 ] }
 bytes = "1.10.1"
-x509-parser = { version = "0.17.0", features = ["verify"] }
+x509-parser = { version = "0.18.1", features = ["verify"] }
 
 [dev-dependencies]
 tempfile = "3.3.0"

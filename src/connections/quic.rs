@@ -8,7 +8,7 @@ use quinn::{
 };
 use ring::signature::Ed25519KeyPair;
 use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer},
     SignatureScheme,
 };
 use std::{sync::Arc, time::Duration};
@@ -25,13 +25,10 @@ const SUPPORTED_PROTOCOL_VERSIONS: [&[u8]; 1] = [b"harddrive-party-v1"];
 
 /// Generate a TLS certificate with Ed25519 keypair
 pub fn generate_certificate() -> anyhow::Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
-    let mut cert_params = rcgen::CertificateParams::new(vec!["peer".into()]);
-    cert_params.alg = &rcgen::PKCS_ED25519;
-    let cert = rcgen::Certificate::from_params(cert_params)?;
-
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()));
-    let cert = CertificateDer::from(cert.serialize_der()?);
-    Ok((cert, key))
+    let params = rcgen::CertificateParams::new(vec!["peer".into()])?;
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let cert = params.self_signed(&key_pair)?;
+    Ok((cert.into(), key_pair.into()))
 }
 
 /// Setup an endpoint for Quic connections with a given socket address and certificate
@@ -101,6 +98,18 @@ fn create_transport_config() -> anyhow::Result<TransportConfig> {
     Ok(transport_config)
 }
 
+// Use the same provider for both endpoints and the custom signature verifiers.
+static CRYPTO_PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::LazyLock::new(|| {
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| {
+                // Quinn uses ring, which lacks post-quantum key exchange.
+                #[allow(deprecated)]
+                Arc::new(rustls::crypto::ring::default_provider())
+            })
+    });
+
 /// Returns default server configuration along with its certificate.
 fn configure_server(
     cert_der: CertificateDer<'static>,
@@ -110,7 +119,8 @@ fn configure_server(
 ) -> anyhow::Result<(ServerConfig, ClientConfig)> {
     let cert_chain = vec![cert_der];
 
-    let crypto = rustls::ServerConfig::builder();
+    let crypto = rustls::ServerConfig::builder_with_provider(CRYPTO_PROVIDER.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
 
     let crypto = if client_verification {
         crypto.with_client_cert_verifier(ClientVerification::new(known_peers.clone()))
@@ -134,11 +144,9 @@ fn configure_server(
         .ok_or_else(|| anyhow!("Cannot get transport config"))? = create_transport_config()?;
 
     // Now set client config (a peer is both server and client)
-    let client_crypto_builder = rustls::client::danger::DangerousClientConfigBuilder {
-        cfg: rustls::ClientConfig::builder(),
-    };
-
-    let mut client_crypto = client_crypto_builder
+    let mut client_crypto = rustls::ClientConfig::builder_with_provider(CRYPTO_PROVIDER.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
         .with_custom_certificate_verifier(ServerVerification::new(known_peers))
         .with_client_cert_resolver(SimpleClientCertResolver::new(cert_chain, priv_key));
 
@@ -190,14 +198,11 @@ impl rustls::client::danger::ServerCertVerifier for ServerVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -208,14 +213,11 @@ impl rustls::client::danger::ServerCertVerifier for ServerVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -267,14 +269,11 @@ impl rustls::server::danger::ClientCertVerifier for ClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -286,14 +285,11 @@ impl rustls::server::danger::ClientCertVerifier for ClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -336,14 +332,11 @@ impl rustls::server::danger::ClientCertVerifier for SkipClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -355,14 +348,11 @@ impl rustls::server::danger::ClientCertVerifier for SkipClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())

@@ -328,7 +328,6 @@ struct QuicPair {
 
 impl QuicPair {
     async fn new(ip: IpAddr, offload: bool) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (client_socket, client_puncher) = bind(ip).await;
         let (server_socket, server_puncher) = bind(ip).await;
         let (cert, key) = generate_certificate().unwrap();
