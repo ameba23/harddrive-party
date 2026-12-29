@@ -23,10 +23,16 @@ thiserror = "1.0.37"
 log = "0.4.17"
 env_logger = "0.10.0"
 rand = "0.8.5"
-quinn = "0.11.12"
+quinn = { version = "0.11.12", default-features = false, features = [
+  "log",
+  "platform-verifier",
+  "runtime-tokio",
+  "rustls-aws-lc-rs",
+  "bloom",
+] }
 quinn-udp = "0.5.16"
 tokio = { version = "1.24.2", features = ["rt-multi-thread", "signal"] }
-rustls = { version = "0.23.49", features = ["ring"], default-features = false }
+rustls = { version = "0.23.49", features = ["aws_lc_rs"], default-features = false }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 clap = { version = "4.3.0", features = ["derive"] }
 colored = "2.0.0"

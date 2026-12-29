@@ -98,17 +98,9 @@ fn create_transport_config() -> anyhow::Result<TransportConfig> {
     Ok(transport_config)
 }
 
-// Use the same provider for both endpoints and the custom signature verifiers.
+// Prefer hybrid X25519MLKEM768 while allowing classical peers to connect.
 static CRYPTO_PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
-    std::sync::LazyLock::new(|| {
-        rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| {
-                // Quinn uses ring, which lacks post-quantum key exchange.
-                #[allow(deprecated)]
-                Arc::new(rustls::crypto::ring::default_provider())
-            })
-    });
+    std::sync::LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
 /// Returns default server configuration along with its certificate.
 fn configure_server(
@@ -369,6 +361,80 @@ mod tests {
     use harddrive_party_shared::wire_messages::{AnnounceAddress, PeerConnectionDetails};
     use rustls::server::danger::ClientCertVerifier;
     use tempfile::TempDir;
+
+    #[test]
+    fn quic_prefers_hybrid_key_exchange_and_supports_classical_peers() {
+        use rustls::{
+            crypto::aws_lc_rs::kx_group::X25519,
+            quic::{ClientConnection, ServerConnection, Space, Version},
+            NamedGroup,
+        };
+
+        let mut classical = (**CRYPTO_PROVIDER).clone();
+        classical.kx_groups = vec![X25519];
+        let classical = Arc::new(classical);
+        let current = &*CRYPTO_PROVIDER;
+
+        for (client_provider, server_provider, expected) in [
+            (current, current, NamedGroup::X25519MLKEM768),
+            (current, &classical, NamedGroup::X25519),
+            (&classical, current, NamedGroup::X25519),
+        ] {
+            let (cert, key) = generate_certificate().unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(client_provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let server = rustls::ServerConfig::builder_with_provider(server_provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+            let mut client = ClientConnection::new(
+                Arc::new(client),
+                Version::V1,
+                "peer".try_into().unwrap(),
+                vec![],
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(server), Version::V1, vec![]).unwrap();
+
+            // A classical server can request another ClientHello via HelloRetryRequest.
+            for _ in 0..2 {
+                let mut hello = Vec::new();
+                client.write_hs(&mut hello);
+                server.read_hs_in_space(&hello, Space::Initial).unwrap();
+                let mut reply = Vec::new();
+                let keys = server.write_hs(&mut reply);
+                client.read_hs_in_space(&reply, Space::Initial).unwrap();
+                if keys.is_some() {
+                    break;
+                }
+            }
+
+            // Advance both sides to the handshake keys before exchanging Finished.
+            let mut buf = Vec::new();
+            assert!(client.write_hs(&mut buf).is_some());
+            server.write_hs(&mut buf);
+            client.read_hs_in_space(&buf, Space::Handshake).unwrap();
+            buf.clear();
+            client.write_hs(&mut buf);
+            server.read_hs_in_space(&buf, Space::Handshake).unwrap();
+            assert!(!server.is_handshaking() && !client.is_handshaking());
+            assert_eq!(
+                client.negotiated_key_exchange_group().unwrap().name(),
+                expected
+            );
+            assert_eq!(
+                server.negotiated_key_exchange_group().unwrap().name(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn client_certificate_verification_matches_the_exact_ed25519_key() {
