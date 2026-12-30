@@ -48,8 +48,8 @@ type IndexCache = LruCache<Request, Vec<Vec<Entry>>>;
 pub struct Peer {
     /// The QUIC connection to this peer
     pub connection: Connection,
-    /// The peer's public ed25519 key
-    pub public_key: PeerId,
+    /// SHA-256 fingerprint of the peer's ML-DSA-65 key
+    pub peer_id: PeerId,
     /// The peer's verified, gossip-authorized announcement, if received.
     pub announcement: Option<AnnouncePeer>,
     /// Cache for peer's file index, to avoid making duplicate requests
@@ -61,17 +61,17 @@ impl Peer {
         connection: Connection,
         event_broadcaster: broadcast::Sender<UiEvent>,
         download_dir: PathBuf,
-        public_key: PeerId,
+        peer_id: PeerId,
         wishlist: WishList,
         announcement: Option<AnnouncePeer>,
     ) -> Self {
         let connection_clone = connection.clone();
 
-        let peer_info = PeerInfo::from_id(public_key);
+        let peer_info = PeerInfo::from_id(peer_id);
         // Process requests for this peer in a separate task
         tokio::spawn(async move {
             if let Err(err) = process_requests(
-                public_key,
+                peer_id,
                 connection_clone,
                 peer_info,
                 wishlist,
@@ -86,7 +86,7 @@ impl Peer {
 
         Self {
             connection,
-            public_key,
+            peer_id,
             announcement,
             index_cache: Arc::new(Mutex::new(LruCache::new(
                 NonZeroUsize::new(CACHE_SIZE).expect("Cache size to be non-zero"),
@@ -97,14 +97,14 @@ impl Peer {
 
 /// Loop over requests for files from this peer
 async fn process_requests(
-    public_key: PeerId,
+    peer_id: PeerId,
     connection: Connection,
     peer_info: PeerInfo,
     wishlist: WishList,
     download_dir: PathBuf,
     event_broadcaster: broadcast::Sender<UiEvent>,
 ) -> anyhow::Result<()> {
-    let request_stream = wishlist.requests_for_peer(public_key.as_bytes());
+    let request_stream = wishlist.requests_for_peer(peer_id.as_bytes());
     pin_mut!(request_stream);
     // Handle download requests for this peer in serial
     while let Some(mut request) = request_stream.next().await {

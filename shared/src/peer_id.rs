@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 use thiserror::Error;
 
-/// The canonical identity of a peer: its Ed25519 public key.
+/// The canonical identity of a peer: SHA-256 of its raw ML-DSA-65 public key.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PeerId([u8; Self::LENGTH]);
 
@@ -13,6 +13,17 @@ impl PeerId {
 
     pub const fn new(bytes: [u8; Self::LENGTH]) -> Self {
         Self(bytes)
+    }
+
+    #[cfg(feature = "native")]
+    pub fn from_public_key(public_key: &[u8]) -> Self {
+        use aws_lc_rs::digest::{digest, SHA256};
+        Self(
+            digest(&SHA256, public_key)
+                .as_ref()
+                .try_into()
+                .expect("SHA-256 is 32 bytes"),
+        )
     }
 
     pub const fn as_bytes(&self) -> &[u8; Self::LENGTH] {

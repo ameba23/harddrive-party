@@ -17,10 +17,13 @@ use crate::{
     },
     errors::UiServerErrorWrapper,
     peer::Peer,
-    subtree_names::{CONFIG, KNOWN_PEERS_V1},
+    subtree_names::{CONFIG, KNOWN_PEERS_V2},
     ui_messages::{PeerInfo, UiEvent, UiServerError},
     wire_messages::{AnnouncePeer, Request},
     SharedState,
+};
+use aws_lc_rs::signature::{
+    KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
 };
 use harddrive_party_shared::{
     wire_messages::{AnnounceAddress, PeerConnectionDetails},
@@ -29,7 +32,6 @@ use harddrive_party_shared::{
 use log::{debug, error, info, warn};
 use quinn::Endpoint;
 use rand::Rng;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::{
     collections::HashMap,
@@ -46,8 +48,8 @@ use tokio::{
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-/// The maximum number of bytes a request message may be
-const MAX_REQUEST_SIZE: usize = 1024;
+// An ML-DSA-65 announcement contains a 1,952-byte key and a 3,309-byte signature.
+const MAX_REQUEST_SIZE: usize = 8 * 1024;
 
 /// Number of times to attempt to reconnect to a peer following lost connection
 const RECONNECT_MAX_ATTEMPTS: usize = 20;
@@ -97,27 +99,17 @@ impl Hdp {
         let db = sled::open(db_dir)?;
         let config_db = db.open_tree(CONFIG)?;
 
-        // Attempt to get keypair / certificate from storage, and otherwise generate them and store
-        let (cert_der, priv_key_der) = {
-            let existing_cert = config_db.get(b"cert");
-            let existing_priv = config_db.get(b"priv");
-            match (existing_cert, existing_priv) {
-                (Ok(Some(cert_der)), Ok(Some(priv_key_der))) => (
-                    CertificateDer::from(cert_der.to_vec()),
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(priv_key_der.to_vec())),
-                ),
-                _ => {
-                    let (cert_der, priv_key_der) = generate_certificate()?;
-                    config_db.insert(b"cert", cert_der.as_ref())?;
-                    config_db.insert(b"priv", priv_key_der.secret_der())?;
-                    (cert_der, priv_key_der)
-                }
-            }
-        };
-
-        // Derive a human-readable name from the public key
-        let (name, peer_id) =
-            certificate_to_name(CertificateDer::from_slice(&cert_der.clone()).into_owned())?;
+        let (cert_der, priv_key_der) = load_identity(&config_db)?;
+        let (name, peer_id) = certificate_to_name(&cert_der)?;
+        let signing_key =
+            PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, priv_key_der.secret_der())
+                .map_err(|_| anyhow::anyhow!("stored ML-DSA-65 private key is invalid"))?;
+        let public_key = signing_key.public_key().as_ref();
+        if PeerId::from_public_key(public_key) != peer_id {
+            return Err(anyhow::anyhow!(
+                "stored certificate and ML-DSA-65 key do not match"
+            ));
+        }
 
         let peers: Arc<Mutex<HashMap<PeerId, Peer>>> = Default::default();
 
@@ -136,7 +128,7 @@ impl Hdp {
             })
             .flatten();
 
-        let known_peers_db = db.open_tree(KNOWN_PEERS_V1)?;
+        let known_peers_db = db.open_tree(KNOWN_PEERS_V2)?;
 
         // Setup peer discovery
         let (socket_option, ipv6_socket_option, peer_discovery) = PeerDiscovery::new(
@@ -151,21 +143,15 @@ impl Hdp {
         .await?;
 
         let (graceful_shutdown_tx, graceful_shutdown_rx) = mpsc::channel(1);
-        let signing_key = Ed25519KeyPair::from_pkcs8(priv_key_der.secret_der())
-            .map_err(|_| anyhow::anyhow!("stored Ed25519 private key is invalid"))?;
-        if signing_key.public_key().as_ref() != peer_id.as_bytes() {
-            return Err(anyhow::anyhow!(
-                "stored certificate and Ed25519 private key do not match"
-            ));
-        }
         let signing_bytes = AnnouncePeer::signing_bytes(&peer_discovery.announce_address)?;
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        signing_key
+            .sign(&signing_bytes, &mut signature)
+            .map_err(|_| anyhow::anyhow!("could not sign peer announcement"))?;
         let self_announcement = AnnouncePeer {
             announce_address: peer_discovery.announce_address.clone(),
-            signature: signing_key
-                .sign(&signing_bytes)
-                .as_ref()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Ed25519 produced an invalid signature length"))?,
+            public_key: public_key.to_vec(),
+            signature,
         };
 
         // Setup shared state used by UI server
@@ -291,7 +277,7 @@ impl Hdp {
                 };
                 info!(
                     "Connecting to known peer... {}",
-                    PeerInfo::from_id(peer.announce_address.public_key).name
+                    PeerInfo::from_id(peer.announce_address.peer_id).name
                 );
                 spawn_outbound_connect(
                     self.server_connection.clone(),
@@ -316,7 +302,7 @@ impl Hdp {
                     ).await {
                         error!("Error when handling incoming peer connection {err:?}");
                          if let Some((_, announce_address)) = maybe_peer_details {
-                            let peer = PeerInfo::from_id(announce_address.public_key);
+                            let peer = PeerInfo::from_id(announce_address.peer_id);
                              self.shared_state.send_event(UiEvent::PeerConnectionFailed { peer, error: err.to_string() }).await;
                         }
                     }
@@ -390,7 +376,7 @@ fn spawn_outbound_connect(
     rpc: Rpc,
     peer: DiscoveredPeer,
 ) {
-    let peer_id = peer.announce_address.public_key;
+    let peer_id = peer.announce_address.peer_id;
     let peer_info = PeerInfo::from_id(peer_id);
     tokio::spawn(async move {
         if !begin_outbound_connect(&shared_state, peer_id).await {
@@ -456,7 +442,7 @@ async fn handle_connection(
     maybe_peer_details: Option<(DiscoveryMethod, AnnounceAddress)>,
     remote_cert: CertificateDer<'static>,
 ) -> Result<(), UiServerError> {
-    let (peer_name, peer_id) = certificate_to_name(remote_cert)
+    let (peer_name, peer_id) = certificate_to_name(&remote_cert)
         .map_err(|err| UiServerError::PeerDiscovery(err.to_string()))?;
     if peer_id == shared_state.id {
         conn.close(1u32.into(), b"self connection");
@@ -470,11 +456,11 @@ async fn handle_connection(
     };
     if maybe_peer_details
         .as_ref()
-        .is_some_and(|(_, address)| address.public_key != peer_id)
+        .is_some_and(|(_, address)| address.peer_id != peer_id)
     {
         conn.close(1u32.into(), b"announce key does not match TLS certificate");
         return Err(UiServerError::ConnectionError(
-            "Announced public key does not match TLS certificate".to_string(),
+            "Announced peer ID does not match TLS certificate".to_string(),
         ));
     }
 
@@ -720,7 +706,7 @@ async fn connect_to_peer(
     };
 
     // Both sides have a temporary endpoint. Give them complementary QUIC roles.
-    let incoming = both_symmetric && shared_state.id < announce_address.public_key;
+    let incoming = both_symmetric && shared_state.id < announce_address.peer_id;
     let connection = if incoming {
         accept_symmetric_connection(&endpoint).await?
     } else {
@@ -761,36 +747,54 @@ async fn accept_symmetric_connection(
     })?
 }
 
-/// Given a TLS certificate, get a 32 byte public key and a human-readable
-/// name derived from it.
-/// This internally verifies the signature, and only accepts Ed25519.
-pub fn certificate_to_name(
-    cert: CertificateDer<'static>,
-) -> Result<(String, PeerId), rustls::Error> {
-    let (_, cert) = X509Certificate::from_der(&cert)
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-
-    cert.verify_signature(None)
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
-
-    let public_key = cert.public_key();
-    // We only accept Ed25519
-    if public_key.algorithm.algorithm.to_string() != "1.3.101.112" {
-        return Err(rustls::Error::InvalidCertificate(
-            rustls::CertificateError::BadEncoding,
-        ));
+/// Keep the v1 Ed25519 credentials intact and persist the new pair atomically.
+fn load_identity(
+    config: &sled::Tree,
+) -> anyhow::Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
+    const CERT: &[u8] = b"cert-v2";
+    const KEY: &[u8] = b"priv-v2";
+    match (config.get(CERT)?, config.get(KEY)?) {
+        (Some(cert), Some(key)) => Ok((
+            CertificateDer::from(cert.to_vec()),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )),
+        (None, None) => {
+            let (cert, key) = generate_certificate()?;
+            let mut batch = sled::Batch::default();
+            batch.insert(CERT, cert.as_ref());
+            batch.insert(KEY, key.secret_der());
+            config.apply_batch(batch)?;
+            Ok((cert, key))
+        }
+        _ => anyhow::bail!("incomplete stored ML-DSA-65 identity"),
     }
-    let public_key: [u8; 32] = public_key
-        .subject_public_key
-        .data
-        .as_ref()
-        .try_into()
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+}
 
-    Ok((
-        key_to_animal::key_to_name(&public_key),
-        PeerId::new(public_key),
-    ))
+/// Verify a self-signed ML-DSA-65 certificate and fingerprint its raw public key.
+pub fn certificate_to_name(cert: &CertificateDer<'_>) -> Result<(String, PeerId), rustls::Error> {
+    const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
+    let bad_encoding = rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding);
+    let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad_encoding.clone())?;
+    let key = cert.public_key();
+    if !rest.is_empty()
+        || key.algorithm.algorithm.to_id_string() != ML_DSA_65_OID
+        || key.algorithm.parameters.is_some()
+        || cert.signature_algorithm != key.algorithm
+        || cert.tbs_certificate.signature != key.algorithm
+        || key.subject_public_key.unused_bits != 0
+        || cert.signature_value.unused_bits != 0
+    {
+        return Err(bad_encoding);
+    }
+    let public_key = key.subject_public_key.data.as_ref();
+    UnparsedPublicKey::new(&ML_DSA_65, public_key)
+        .verify(
+            cert.tbs_certificate.as_ref(),
+            cert.signature_value.data.as_ref(),
+        )
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
+    let id = PeerId::from_public_key(public_key);
+    Ok((PeerInfo::from_id(id).name, id))
 }
 
 /// Accept an incoming request on a QUIC connection, and read the request message
@@ -912,6 +916,58 @@ mod tests {
     use super::*;
     use crate::connections::discovery::stun::test_utils::spawn_mock_stun_server;
     use tempfile::TempDir;
+
+    #[test]
+    fn v2_identity_persists_without_replacing_legacy_credentials() {
+        let storage = TempDir::new().unwrap();
+        let db = sled::open(storage.path()).unwrap();
+        let config = db.open_tree(CONFIG).unwrap();
+        config.insert(b"cert", b"legacy cert").unwrap();
+        config.insert(b"priv", b"legacy key").unwrap();
+        let (cert, key) = load_identity(&config).unwrap();
+        let (reloaded_cert, reloaded_key) = load_identity(&config).unwrap();
+        assert_eq!(cert, reloaded_cert);
+        assert!(key.secret_der() == reloaded_key.secret_der());
+        assert_eq!(
+            config.get(b"cert").unwrap().unwrap().as_ref(),
+            b"legacy cert"
+        );
+        assert_eq!(
+            config.get(b"priv").unwrap().unwrap().as_ref(),
+            b"legacy key"
+        );
+
+        let signing_key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, key.secret_der()).unwrap();
+        let (_, id) = certificate_to_name(&cert).unwrap();
+        assert_eq!(
+            id,
+            PeerId::from_public_key(signing_key.public_key().as_ref())
+        );
+
+        // Never silently rotate a partially stored identity.
+        config.remove(b"priv-v2").unwrap();
+        assert!(load_identity(&config).is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_and_legacy_certificates() {
+        let (cert, _) = generate_certificate().unwrap();
+        let mut tampered = cert.to_vec();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            certificate_to_name(&tampered.into()),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
+        ));
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let legacy = rcgen::CertificateParams::new(vec!["peer".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert!(certificate_to_name(&legacy.into()).is_err());
+    }
 
     #[tokio::test]
     async fn symmetric_peers_establish_quic_on_the_punched_sockets() {

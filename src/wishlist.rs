@@ -35,8 +35,8 @@ pub struct DownloadRequest {
     pub request_id: u32,
     /// Time when request made relative to unix epoch
     pub timestamp: Duration,
-    /// Public key of peer holding file
-    pub peer_public_key: [u8; 32],
+    /// Peer ID of the file owner
+    pub peer_id: [u8; 32],
     /// Whether the requested path is a directory.
     pub is_dir: bool,
 }
@@ -46,7 +46,7 @@ impl DownloadRequest {
         path: String,
         total_size: u64,
         request_id: u32,
-        peer_public_key: [u8; 32],
+        peer_id: [u8; 32],
         is_dir: bool,
     ) -> Self {
         let system_time = SystemTime::now();
@@ -63,13 +63,13 @@ impl DownloadRequest {
             total_size,
             request_id,
             timestamp,
-            peer_public_key,
+            peer_id,
             is_dir,
         }
     }
 
     /// Given a serialized db entry, make a DownloadRequest
-    /// key: `<request_id>` value: `<timestamp><total_size><peer_public_key><is_dir><requested_path>`
+    /// key: `<request_id>` value: `<timestamp><total_size><peer_id><is_dir><requested_path>`
     pub fn from_db_key_value(key: Vec<u8>, value: Vec<u8>) -> Result<Self, DbError> {
         if key.len() != 4 {
             return Err(DbError::BadLength(
@@ -91,7 +91,7 @@ impl DownloadRequest {
         let total_size_buf: [u8; 8] = value[8..16].try_into()?;
         let total_size = u64::from_be_bytes(total_size_buf);
 
-        let peer_public_key: [u8; 32] = value[16..48].try_into()?;
+        let peer_id: [u8; 32] = value[16..48].try_into()?;
 
         let is_dir = value[48] == 1;
 
@@ -102,14 +102,14 @@ impl DownloadRequest {
             total_size,
             request_id,
             timestamp,
-            peer_public_key,
+            peer_id,
             is_dir,
         })
     }
 
     /// Convert to a db entry for both 'by request_id' and 'by timestamp'
     ///
-    /// key: `<request_id>` value: `<timestamp><total_size><peer_public_key><is_dir><requested_path>`
+    /// key: `<request_id>` value: `<timestamp><total_size><peer_id><is_dir><requested_path>`
     /// key: `<timestamp><request_id>` value: `<request_id>`
     fn to_db_key_value(&self) -> (KeyValue, KeyValue) {
         let path_buf = self.path.as_bytes();
@@ -124,7 +124,7 @@ impl DownloadRequest {
         let mut value1 = Vec::with_capacity(8 + 8 + 32 + 1 + path_buf.len());
         value1.append(&mut timestamp_secs_buf.to_vec());
         value1.append(&mut total_size_buf.to_vec());
-        value1.append(&mut self.peer_public_key.clone().to_vec());
+        value1.append(&mut self.peer_id.clone().to_vec());
         value1.append(&mut is_dir_buf.to_vec());
         value1.append(&mut path_buf.to_vec());
         let kv1 = (request_id_buf.to_vec(), value1);
@@ -137,7 +137,7 @@ impl DownloadRequest {
 
     /// Given a completed requests db record, create a download request
     ///
-    /// key: `<request_id>` value: `<timestamp><peer_public_key><total_size><path>`
+    /// key: `<request_id>` value: `<timestamp><peer_id><total_size><path>`
     pub fn from_completed_requests_db_key_value(
         key: Vec<u8>,
         value: Vec<u8>,
@@ -160,7 +160,7 @@ impl DownloadRequest {
         let timestamp_secs = u64::from_be_bytes(timestamp_buf);
         let timestamp = Duration::from_secs(timestamp_secs);
 
-        let peer_public_key: [u8; 32] = value[8..32 + 8].try_into()?;
+        let peer_id: [u8; 32] = value[8..32 + 8].try_into()?;
 
         let total_size_buf: [u8; 8] = value[32 + 8..32 + 8 + 8].try_into()?;
         let total_size = u64::from_be_bytes(total_size_buf);
@@ -172,7 +172,7 @@ impl DownloadRequest {
             total_size,
             request_id,
             timestamp,
-            peer_public_key,
+            peer_id,
             is_dir: false,
         })
     }
@@ -183,7 +183,7 @@ impl DownloadRequest {
             total_size: self.total_size,
             request_id: self.request_id,
             timestamp: self.timestamp,
-            peer: PeerInfo::from_id(PeerId::new(self.peer_public_key)),
+            peer: PeerInfo::from_id(PeerId::new(self.peer_id)),
             progress,
             is_dir: self.is_dir,
         }
@@ -205,7 +205,7 @@ pub struct RequestedFile {
 
 impl RequestedFile {
     /// Given a serialized wishlist db entry, make a [RequestedFile]
-    /// key: `<peer_public_key><timestamp><request_id><path>` value: `<size>`
+    /// key: `<peer_id><timestamp><request_id><path>` value: `<size>`
     fn from_db_key_value(key: Vec<u8>, value: Vec<u8>) -> Result<Self, DbError> {
         if key.len() < 44 || value.len() != 8 {
             return Err(DbError::BadLength("Invalid peer queue entry".into()));
@@ -255,16 +255,12 @@ impl RequestedFile {
     /// Convert to a db entry for both 'by peer' and 'by request id'
     ///
     /// key2: `<requestid><path>` value2: `<size><downloaded>`
-    fn to_db_key_value(
-        &self,
-        peer_public_key: [u8; 32],
-        timestamp: Duration,
-    ) -> (KeyValue, KeyValue) {
+    fn to_db_key_value(&self, peer_id: [u8; 32], timestamp: Duration) -> (KeyValue, KeyValue) {
         let path_buf = self.path.as_bytes();
         let request_id_buf = self.request_id.to_be_bytes();
         let size_buf = self.size.to_be_bytes();
         let mut key = Vec::with_capacity(32 + 8 + 4 + path_buf.len());
-        key.extend_from_slice(&peer_public_key);
+        key.extend_from_slice(&peer_id);
         key.extend_from_slice(&timestamp.as_secs().to_be_bytes());
         key.extend_from_slice(&request_id_buf);
         key.extend_from_slice(path_buf);
@@ -297,7 +293,7 @@ impl RequestedFile {
 #[derive(Clone)]
 pub struct WishList {
     /// Requests
-    /// key: `<request_id>` value: `<timestamp><total_size><peer_public_key><requested_path>`
+    /// key: `<request_id>` value: `<timestamp><total_size><peer_id><requested_path>`
     requests_by_request_id: sled::Tree,
     /// Requests by timestamp
     /// key: `<timestamp><request_id>` value: `<request_id>`
@@ -308,7 +304,7 @@ pub struct WishList {
     bytes_downloaded_by_request_id: sled::Tree,
     /// Requested files ordered by peer
     /// This is used by the peer handler to subscribe to incoming requests
-    /// key: `<peer_public_key><timestamp><request_id><path>` value: `<size>`
+    /// key: `<peer_id><timestamp><request_id><path>` value: `<size>`
     requested_files_by_peer: sled::Tree,
     /// Requested files ordered by request_id
     /// We dont store bytes downloaded for individual files - only bool whether or not they are
@@ -392,13 +388,10 @@ impl WishList {
     /// The returned stream first yields all currently outstanding files for the peer, then
     /// continues with new requests as they are inserted. This is what allows downloads to resume
     /// when a peer reconnects and a new per-peer worker subscribes.
-    pub fn requests_for_peer(
-        &self,
-        peer_public_key: &[u8; 32],
-    ) -> BoxStream<'static, RequestedFile> {
+    pub fn requests_for_peer(&self, peer_id: &[u8; 32]) -> BoxStream<'static, RequestedFile> {
         let existing_requests = self
             .requested_files_by_peer
-            .scan_prefix(peer_public_key)
+            .scan_prefix(peer_id)
             .filter_map(|kv_result| match kv_result {
                 Ok((key, value)) => {
                     RequestedFile::from_db_key_value(key.to_vec(), value.to_vec()).ok()
@@ -406,7 +399,7 @@ impl WishList {
                 Err(_) => None,
             });
 
-        let mut subscriber = self.requested_files_by_peer.watch_prefix(peer_public_key);
+        let mut subscriber = self.requested_files_by_peer.watch_prefix(peer_id);
 
         let stream = stream! {
             // First add outstanding requests
@@ -444,8 +437,8 @@ impl WishList {
     pub fn add_requested_file(&self, requested_file: &RequestedFile) -> Result<(), DbError> {
         let download_request = self.get_request(requested_file.request_id)?;
 
-        let ((key, value), (key2, value2)) = requested_file
-            .to_db_key_value(download_request.peer_public_key, download_request.timestamp);
+        let ((key, value), (key2, value2)) =
+            requested_file.to_db_key_value(download_request.peer_id, download_request.timestamp);
         self.requested_files_by_peer.insert(key, value)?;
         self.requested_files_by_request_id.insert(key2, value2)?;
 
@@ -464,8 +457,8 @@ impl WishList {
             .ok_or(DbError::NoRequest)?;
         let download_request =
             DownloadRequest::from_db_key_value(request_id.to_vec(), request_details.to_vec())?;
-        let ((key, _value), (key2, value2)) = requested_file
-            .to_db_key_value(download_request.peer_public_key, download_request.timestamp);
+        let ((key, _value), (key2, value2)) =
+            requested_file.to_db_key_value(download_request.peer_id, download_request.timestamp);
         if self.requested_files_by_peer.remove(key)?.is_none() {
             return Ok(false);
         }
@@ -564,7 +557,7 @@ mod tests {
             dl_req.timestamp.as_secs(),
             decoded_request.timestamp.as_secs()
         );
-        assert_eq!(dl_req.peer_public_key, decoded_request.peer_public_key);
+        assert_eq!(dl_req.peer_id, decoded_request.peer_id);
     }
 
     #[tokio::test]
@@ -662,13 +655,13 @@ mod tests {
         let db = sled::open(db_dir).expect("open");
         let wishlist = WishList::new(&db).unwrap();
 
-        let peer_public_key = *b"23lkjfsdfljkfsdlskdjsfdklfsddjsd";
+        let peer_id = *b"23lkjfsdfljkfsdlskdjsfdklfsddjsd";
         let request_id = 7;
         let request = DownloadRequest::new(
             "music/single.mp3".to_string(),
             1024,
             request_id,
-            peer_public_key,
+            peer_id,
             false,
         );
         let requested_file = RequestedFile {
@@ -681,7 +674,7 @@ mod tests {
         wishlist.add_request(&request).unwrap();
         wishlist.add_requested_file(&requested_file).unwrap();
 
-        let mut request_stream = wishlist.requests_for_peer(&peer_public_key);
+        let mut request_stream = wishlist.requests_for_peer(&peer_id);
         assert_eq!(request_stream.next().await, Some(requested_file));
     }
 }

@@ -8,12 +8,12 @@ use thiserror::Error;
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Hash, Eq)]
 pub struct AnnounceAddress {
     connection_candidates: Vec<PeerConnectionDetails>,
-    pub public_key: PeerId,
+    pub peer_id: PeerId,
 }
 
 impl AnnounceAddress {
     pub fn new(
-        public_key: PeerId,
+        peer_id: PeerId,
         connection_details_ipv4: PeerConnectionDetails,
         connection_details_ipv6: Option<PeerConnectionDetails>,
     ) -> Self {
@@ -24,7 +24,7 @@ impl AnnounceAddress {
             connection_candidates.push(v6);
         }
         Self {
-            public_key,
+            peer_id,
             connection_candidates,
         }
     }
@@ -32,11 +32,11 @@ impl AnnounceAddress {
     /// Only used to reconstruct after deserializing the internal candidate list
     /// (e.g. from storage). Prefer [`Self::new`] for ordinary construction.
     pub fn from_candidates(
-        public_key: PeerId,
+        peer_id: PeerId,
         connection_candidates: Vec<PeerConnectionDetails>,
     ) -> Self {
         Self {
-            public_key,
+            peer_id,
             connection_candidates,
         }
     }
@@ -64,14 +64,20 @@ impl AnnounceAddress {
         if !input_string.is_ascii() || input_string.len() <= PeerId::ENCODED_LENGTH {
             return Err(AnnounceAddressDecodeError::BadLength);
         }
+        let input_string = input_string
+            .strip_prefix("v2:")
+            .ok_or(AnnounceAddressDecodeError::UnsupportedVersion)?;
+        if input_string.len() <= PeerId::ENCODED_LENGTH {
+            return Err(AnnounceAddressDecodeError::BadLength);
+        }
         let (key, payload) = input_string.split_at(PeerId::ENCODED_LENGTH);
-        let public_key = key
+        let peer_id = key
             .parse()
             .map_err(|error: crate::peer_id::PeerIdParseError| {
-                AnnounceAddressDecodeError::PublicKey(error.to_string())
+                AnnounceAddressDecodeError::PeerId(error.to_string())
             })?;
         let Some(payload) = payload.strip_prefix('.') else {
-            return Self::decode_single_candidate(public_key, payload);
+            return Self::decode_single_candidate(peer_id, payload);
         };
         let shape_char = payload
             .chars()
@@ -125,14 +131,14 @@ impl AnnounceAddress {
         }
 
         Ok(AnnounceAddress {
-            public_key,
+            peer_id,
             connection_candidates,
         })
     }
 
     // Single unscoped candidates retain main's port-first encoding.
     fn decode_single_candidate(
-        public_key: PeerId,
+        peer_id: PeerId,
         payload: &str,
     ) -> Result<Self, AnnounceAddressDecodeError> {
         let (body, marker) = payload.split_at(payload.len() - 1);
@@ -166,7 +172,7 @@ impl AnnounceAddress {
             Variant::Asymmetric => PeerConnectionDetails::Asymmetric(SocketAddr::new(ip, port)),
             Variant::Symmetric => PeerConnectionDetails::Symmetric(ip),
         };
-        Ok(Self::from_candidates(public_key, vec![candidate]))
+        Ok(Self::from_candidates(peer_id, vec![candidate]))
     }
 }
 
@@ -196,7 +202,7 @@ impl std::fmt::Display for AnnounceAddress {
                     }
                 }
                 let base64 = BASE64_STANDARD_NO_PAD.encode(body);
-                return write!(f, "{}{base64}{marker}", self.public_key);
+                return write!(f, "v2:{}{base64}{marker}", self.peer_id);
             }
         }
 
@@ -245,7 +251,7 @@ impl std::fmt::Display for AnnounceAddress {
         }
 
         let base64 = BASE64_STANDARD_NO_PAD.encode(&body);
-        write!(f, "{}.{base64}{:x}", self.public_key, shape.to_nibble())
+        write!(f, "v2:{}.{base64}{:x}", self.peer_id, shape.to_nibble())
     }
 }
 
@@ -347,14 +353,16 @@ fn base64_len_no_pad(n: usize) -> usize {
 
 #[derive(Error, Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub enum AnnounceAddressDecodeError {
+    #[error("Expected a v2 announce address")]
+    UnsupportedVersion,
     #[error("Bad length")]
     BadLength,
     #[error("Unrecognized shape marker")]
     UnrecognizedShape,
     #[error("Bad base64")]
     Base64(String),
-    #[error("Invalid public key: {0}")]
-    PublicKey(String),
+    #[error("Invalid peer ID: {0}")]
+    PeerId(String),
 }
 
 impl From<base64::DecodeError> for AnnounceAddressDecodeError {
@@ -506,7 +514,7 @@ mod tests {
     #[test]
     fn zero_shape_errors() {
         assert_eq!(
-            AnnounceAddress::from_string(format!("{}.0", test_key())).unwrap_err(),
+            AnnounceAddress::from_string(format!("v2:{}.0", test_key())).unwrap_err(),
             AnnounceAddressDecodeError::UnrecognizedShape,
         );
     }
@@ -514,7 +522,7 @@ mod tests {
     #[test]
     fn non_hex_shape_errors() {
         assert_eq!(
-            AnnounceAddress::from_string(format!("{}.abcz", test_key())).unwrap_err(),
+            AnnounceAddress::from_string(format!("v2:{}.abcz", test_key())).unwrap_err(),
             AnnounceAddressDecodeError::UnrecognizedShape,
         );
     }
@@ -523,7 +531,7 @@ mod tests {
     fn truncated_body_errors() {
         // shape=1 → v4 NoNat body = 6 bytes = 8 base64 chars, but we give 2.
         assert_eq!(
-            AnnounceAddress::from_string(format!("{}.XY1", test_key())).unwrap_err(),
+            AnnounceAddress::from_string(format!("v2:{}.XY1", test_key())).unwrap_err(),
             AnnounceAddressDecodeError::BadLength,
         );
     }
@@ -539,6 +547,7 @@ mod tests {
         .to_string();
         for invalid in [
             String::new(),
+            valid.strip_prefix("v2:").unwrap().to_string(),
             "amberCloudYakEJLLAHEK2".to_string(),
             format!("{}{}", &valid[..valid.len() - 1], "9"),
             format!("+{}", &valid[1..]),

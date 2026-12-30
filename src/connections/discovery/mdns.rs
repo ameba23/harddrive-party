@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::mpsc::Sender;
 
 /// Name of the mDNS service
-const SERVICE_TYPE: &str = "_hdp._udp.local.";
+const SERVICE_TYPE: &str = "_hdp-v2._udp.local.";
 
 /// Used when giving the announce address as a property of a [ServiceInfo]
 const ANNOUNCE_ADDRESS_PROPERTY_NAME: &str = "hdp-aa";
@@ -109,7 +109,7 @@ fn create_service_info(
     annouce_address: AnnounceAddress,
 ) -> anyhow::Result<ServiceInfo> {
     let instance_name = &id[0..min(16, id.len())];
-    // Both instance name and hostname are derived from the peer's public key,
+    // Both instance name and hostname are derived from the peer ID,
     // so collisions are not possible. Skipping the RFC 6762 §8 probe avoids the
     // 750ms delay before our records hit the wire — without it, a peer that
     // started first can initiate an inbound connection before our discovery
@@ -247,7 +247,7 @@ mod tests {
         // pathway (e.g. a hostname conflict suppressing one peer's records)
         // would prevent Alice from ever seeing Bob.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !alice_known.has(&bob_announce.public_key) {
+        while !alice_known.has(&bob_announce.peer_id) {
             if tokio::time::Instant::now() >= deadline {
                 panic!("Alice did not learn of Bob via mDNS within timeout");
             }

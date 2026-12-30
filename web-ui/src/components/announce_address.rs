@@ -5,7 +5,7 @@ use thaw::*;
 
 #[component]
 pub fn AnnounceAddressView(announce_address: AnnounceAddress) -> impl IntoView {
-    let peer = PeerInfo::from_id(announce_address.public_key);
+    let peer = PeerInfo::from_id(announce_address.peer_id);
     let name = format!("{}#{}", peer.name, peer.id.abbreviated());
     let details = announce_address
         .connection_candidates()
@@ -58,7 +58,7 @@ mod tests {
             ),
             None,
         );
-        let expected_name = PeerInfo::from_id(announce_address.public_key).name;
+        let expected_name = PeerInfo::from_id(announce_address.peer_id).name;
         let handle = mount_to(host.clone(), || {
             view! {
                 <AnnounceAddressView announce_address=announce_address />
@@ -83,7 +83,7 @@ mod tests {
             ),
             None,
         );
-        let expected_name = PeerInfo::from_id(announce_address.public_key).name;
+        let expected_name = PeerInfo::from_id(announce_address.peer_id).name;
         let handle = mount_to(host.clone(), || {
             view! {
                 <AnnounceAddressView announce_address=announce_address />

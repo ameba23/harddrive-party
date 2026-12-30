@@ -72,6 +72,22 @@ struct ReadRequest {
     requester: PeerInfo,
 }
 
+/// Cache a verified announcement and report whether its address needs relaying.
+fn cache_verified_announcement(
+    announcements: &mut HashMap<PeerId, AnnouncePeer>,
+    incoming: &AnnouncePeer,
+) -> bool {
+    // ML-DSA can produce different signatures for the same address.
+    if announcements
+        .get(&incoming.peer_id())
+        .is_some_and(|cached| cached.announce_address == incoming.announce_address)
+    {
+        return false;
+    }
+    announcements.insert(incoming.peer_id(), incoming.clone());
+    true
+}
+
 /// Remote Procedure Call - process remote requests
 #[derive(Clone)]
 pub struct Rpc {
@@ -160,7 +176,7 @@ impl Rpc {
                                 }
                                 return;
                             }
-                            info!("Received self-announcement {announce_peer:?}");
+                            info!("Received self-announcement from {peer_id}");
                             self.handle_self_announcement(&announce_peer, peer_id).await;
                         } else if awaiting_self_announcement {
                             warn!(
@@ -236,12 +252,7 @@ impl Rpc {
     async fn store_and_relay_verified(&self, announce_peer: &AnnouncePeer, sender: PeerId) {
         let should_relay = {
             let mut announcements = self.verified_announcements.lock().await;
-            if announcements.get(&announce_peer.peer_id()) == Some(announce_peer) {
-                false
-            } else {
-                announcements.insert(announce_peer.peer_id(), announce_peer.clone());
-                true
-            }
+            cache_verified_announcement(&mut announcements, announce_peer)
         };
         if !should_relay {
             return;
@@ -525,6 +536,52 @@ pub enum RpcError {
 // }
 
 #[cfg(test)]
+mod gossip_tests {
+    use super::*;
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+    use harddrive_party_shared::wire_messages::{AnnounceAddress, PeerConnectionDetails};
+
+    #[test]
+    fn relay_only_new_or_changed_verified_addresses() {
+        let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let public_key = key.public_key().as_ref();
+        let id = PeerId::from_public_key(public_key);
+        let sign = |port| {
+            let address = AnnounceAddress::new(
+                id,
+                PeerConnectionDetails::NoNat(([127, 0, 0, 1], port).into()),
+                None,
+            );
+            let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+            key.sign(
+                &AnnouncePeer::signing_bytes(&address).unwrap(),
+                &mut signature,
+            )
+            .unwrap();
+            let announcement = AnnouncePeer {
+                announce_address: address,
+                public_key: public_key.to_vec(),
+                signature,
+            };
+            assert!(announcement.verify());
+            announcement
+        };
+
+        let mut cache = HashMap::new();
+        let first = sign(4000);
+        let resigned = sign(4000);
+        assert_ne!(first.signature, resigned.signature);
+        assert!(cache_verified_announcement(&mut cache, &first));
+        assert!(!cache_verified_announcement(&mut cache, &resigned));
+        assert_eq!(cache[&id], first);
+
+        let updated = sign(4001);
+        assert!(cache_verified_announcement(&mut cache, &updated));
+        assert_eq!(cache[&id], updated);
+    }
+}
+
+#[cfg(test)]
 mod upload_tests {
     use super::*;
     use crate::connections::quic::generate_certificate;
@@ -542,7 +599,6 @@ mod upload_tests {
 
     impl Fixture {
         async fn new() -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let storage = TempDir::new().unwrap();
             let share = storage.path().join("shared");
             fs::create_dir(&share).await.unwrap();

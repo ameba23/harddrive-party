@@ -22,11 +22,11 @@ impl KnownPeers {
     pub fn add_peer(&self, announce_address: &AnnounceAddress) -> Result<(), UiServerErrorWrapper> {
         let connection_details = codec::serialize(&announce_address.connection_candidates())?;
         self.db
-            .insert(announce_address.public_key.as_bytes(), connection_details)?;
+            .insert(announce_address.peer_id.as_bytes(), connection_details)?;
         Ok(())
     }
 
-    /// Check if we know the exact public key during certificate verification.
+    /// Check if we know the peer ID during certificate verification.
     pub fn has(&self, id: &PeerId) -> bool {
         self.db.contains_key(id.as_bytes()).unwrap_or_default()
     }
@@ -36,13 +36,13 @@ impl KnownPeers {
         Box::new(self.db.iter().filter_map(|kv_result| {
             let (k, v) = kv_result.ok()?;
 
-            let public_key = PeerId::new(k.as_ref().try_into().ok()?);
+            let peer_id = PeerId::new(k.as_ref().try_into().ok()?);
             let candidates = codec::deserialize(&v)
                 .or_else(|_| {
                     codec::deserialize::<PeerConnectionDetails>(&v).map(|detail| vec![detail])
                 })
                 .ok()?;
-            Some(AnnounceAddress::from_candidates(public_key, candidates))
+            Some(AnnounceAddress::from_candidates(peer_id, candidates))
         }))
     }
 }
@@ -68,8 +68,8 @@ mod tests {
 
         peers.add_peer(&address).unwrap();
 
-        assert!(peers.has(&address.public_key));
-        assert!(tree.contains_key(address.public_key.as_bytes()).unwrap());
+        assert!(peers.has(&address.peer_id));
+        assert!(tree.contains_key(address.peer_id.as_bytes()).unwrap());
         assert_eq!(peers.iter().collect::<Vec<_>>(), vec![address]);
     }
 
@@ -78,14 +78,14 @@ mod tests {
         let storage = TempDir::new().unwrap();
         let db = sled::open(storage.path()).unwrap();
         let tree = db.open_tree(b"k1").unwrap();
-        let public_key = PeerId::new([17; 32]);
+        let peer_id = PeerId::new([17; 32]);
         let candidate = PeerConnectionDetails::NoNat("203.0.113.17:7017".parse().unwrap());
-        tree.insert(public_key.as_bytes(), codec::serialize(&candidate).unwrap())
+        tree.insert(peer_id.as_bytes(), codec::serialize(&candidate).unwrap())
             .unwrap();
 
         assert_eq!(
             KnownPeers::new(tree).iter().next(),
-            Some(AnnounceAddress::new(public_key, candidate, None)),
+            Some(AnnounceAddress::new(peer_id, candidate, None)),
         );
     }
 

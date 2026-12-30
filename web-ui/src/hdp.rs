@@ -183,7 +183,7 @@ pub fn HdpUi() -> impl IntoView {
                         if let Some(announce_address) =
                             pending_peers.clone().iter().find(|&address| {
                                 AnnounceAddress::from_string(address.clone())
-                                    .is_ok_and(|a| a.public_key == peer.id)
+                                    .is_ok_and(|a| a.peer_id == peer.id)
                             })
                         {
                             pending_peers.remove(announce_address);
@@ -215,7 +215,7 @@ pub fn HdpUi() -> impl IntoView {
                         if let Some(announce_address) =
                             pending_peers.clone().iter().find(|&address| {
                                 AnnounceAddress::from_string(address.clone())
-                                    .is_ok_and(|a| a.public_key == peer.id)
+                                    .is_ok_and(|a| a.peer_id == peer.id)
                             })
                         {
                             pending_peers.remove(announce_address);

@@ -1,14 +1,13 @@
 //! Configuration for QUIC connections to remote peers
 use anyhow::anyhow;
 use harddrive_party_shared::ui_messages::UiServerError;
-use log::{debug, warn};
 use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
     AsyncUdpSocket, ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig,
 };
-use ring::signature::Ed25519KeyPair;
 use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    crypto::aws_lc_rs,
+    pki_types::{CertificateDer, PrivateKeyDer},
     SignatureScheme,
 };
 use std::{sync::Arc, time::Duration};
@@ -21,17 +20,14 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// This makes it possible to add breaking protocol changes and provide backwards compatibility
-const SUPPORTED_PROTOCOL_VERSIONS: [&[u8]; 1] = [b"harddrive-party-v1"];
+const SUPPORTED_PROTOCOL_VERSIONS: [&[u8]; 1] = [b"harddrive-party-v2"];
 
-/// Generate a TLS certificate with Ed25519 keypair
+/// Generate a TLS certificate with ML-DSA-65 keypair
 pub fn generate_certificate() -> anyhow::Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
-    let mut cert_params = rcgen::CertificateParams::new(vec!["peer".into()]);
-    cert_params.alg = &rcgen::PKCS_ED25519;
-    let cert = rcgen::Certificate::from_params(cert_params)?;
-
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()));
-    let cert = CertificateDer::from(cert.serialize_der()?);
-    Ok((cert, key))
+    let params = rcgen::CertificateParams::new(vec!["peer".into()])?;
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
+    let cert = params.self_signed(&key_pair)?;
+    Ok((cert.into(), key_pair.into()))
 }
 
 /// Setup an endpoint for Quic connections with a given socket address and certificate
@@ -101,6 +97,14 @@ fn create_transport_config() -> anyhow::Result<TransportConfig> {
     Ok(transport_config)
 }
 
+// Both client and server require hybrid key exchange.
+static CRYPTO_PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::LazyLock::new(|| {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+        Arc::new(provider)
+    });
+
 /// Returns default server configuration along with its certificate.
 fn configure_server(
     cert_der: CertificateDer<'static>,
@@ -110,7 +114,8 @@ fn configure_server(
 ) -> anyhow::Result<(ServerConfig, ClientConfig)> {
     let cert_chain = vec![cert_der];
 
-    let crypto = rustls::ServerConfig::builder();
+    let crypto = rustls::ServerConfig::builder_with_provider(CRYPTO_PROVIDER.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
 
     let crypto = if client_verification {
         crypto.with_client_cert_verifier(ClientVerification::new(known_peers.clone()))
@@ -134,13 +139,11 @@ fn configure_server(
         .ok_or_else(|| anyhow!("Cannot get transport config"))? = create_transport_config()?;
 
     // Now set client config (a peer is both server and client)
-    let client_crypto_builder = rustls::client::danger::DangerousClientConfigBuilder {
-        cfg: rustls::ClientConfig::builder(),
-    };
-
-    let mut client_crypto = client_crypto_builder
+    let mut client_crypto = rustls::ClientConfig::builder_with_provider(CRYPTO_PROVIDER.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
         .with_custom_certificate_verifier(ServerVerification::new(known_peers))
-        .with_client_cert_resolver(SimpleClientCertResolver::new(cert_chain, priv_key));
+        .with_client_auth_cert(cert_chain, priv_key)?;
 
     client_crypto.alpn_protocols = supported_protocols;
 
@@ -170,11 +173,8 @@ impl rustls::client::danger::ServerCertVerifier for ServerVerification {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let owned_bytes = end_entity.as_ref().to_vec();
-        let owned_cert = CertificateDer::from(owned_bytes);
-
         // This internally verifies the signature
-        let (_, id) = certificate_to_name(owned_cert)?;
+        let (_, id) = certificate_to_name(end_entity)?;
         if self.known_peers.has(&id) {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
@@ -190,14 +190,11 @@ impl rustls::client::danger::ServerCertVerifier for ServerVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -208,21 +205,18 @@ impl rustls::client::danger::ServerCertVerifier for ServerVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -244,10 +238,8 @@ impl rustls::server::danger::ClientCertVerifier for ClientVerification {
         _intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        let owned_bytes = end_entity.as_ref().to_vec();
-        let owned_cert = CertificateDer::from(owned_bytes);
         // This internally verifies the signature
-        let (_, id) = certificate_to_name(owned_cert)?;
+        let (_, id) = certificate_to_name(end_entity)?;
         if self.known_peers.has(&id) {
             Ok(rustls::server::danger::ClientCertVerified::assertion())
         } else {
@@ -267,14 +259,11 @@ impl rustls::server::danger::ClientCertVerifier for ClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -286,20 +275,17 @@ impl rustls::server::danger::ClientCertVerifier for ClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -319,10 +305,8 @@ impl rustls::server::danger::ClientCertVerifier for SkipClientVerification {
         _intermediates: &[CertificateDer],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        let owned_bytes = end_entity.as_ref().to_vec();
-        let owned_cert = CertificateDer::from(owned_bytes);
         // This internally verifies the signature
-        let _ = certificate_to_name(owned_cert)?;
+        let _ = certificate_to_name(end_entity)?;
         Ok(rustls::server::danger::ClientCertVerified::assertion())
     }
 
@@ -336,14 +320,11 @@ impl rustls::server::danger::ClientCertVerifier for SkipClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
@@ -355,21 +336,18 @@ impl rustls::server::danger::ClientCertVerifier for SkipClientVerification {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .ok_or_else(|| rustls::Error::General("No crypto provider installed".into()))?;
-
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &CRYPTO_PROVIDER.signature_verification_algorithms,
         )?;
 
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -381,12 +359,90 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn client_certificate_verification_matches_the_exact_ed25519_key() {
+    fn quic_requires_hybrid_key_exchange_in_both_directions() {
+        use rustls::{
+            crypto::aws_lc_rs::kx_group::X25519,
+            quic::{ClientConnection, ServerConnection, Space, Version},
+            NamedGroup,
+        };
+
+        let mut classical = (**CRYPTO_PROVIDER).clone();
+        classical.kx_groups = vec![X25519];
+        let classical = Arc::new(classical);
+        let current = &*CRYPTO_PROVIDER;
+
+        for (client_provider, server_provider, compatible) in [
+            (current, current, true),
+            (current, &classical, false),
+            (&classical, current, false),
+        ] {
+            let (cert, key) = generate_certificate().unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(client_provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let server = rustls::ServerConfig::builder_with_provider(server_provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+            let mut client = ClientConnection::new(
+                Arc::new(client),
+                Version::V1,
+                "peer".try_into().unwrap(),
+                vec![],
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(server), Version::V1, vec![]).unwrap();
+
+            let mut hello = Vec::new();
+            client.write_hs(&mut hello);
+            let result = server.read_hs_in_space(&hello, Space::Initial);
+            if !compatible {
+                assert_eq!(
+                    result,
+                    Err(rustls::Error::PeerIncompatible(
+                        rustls::PeerIncompatible::NoKxGroupsInCommon,
+                    ))
+                );
+                continue;
+            }
+            result.unwrap();
+            let mut reply = Vec::new();
+            server.write_hs(&mut reply);
+            client.read_hs_in_space(&reply, Space::Initial).unwrap();
+
+            // Advance both sides to the handshake keys before exchanging Finished.
+            let mut buf = Vec::new();
+            assert!(client.write_hs(&mut buf).is_some());
+            server.write_hs(&mut buf);
+            client.read_hs_in_space(&buf, Space::Handshake).unwrap();
+            buf.clear();
+            client.write_hs(&mut buf);
+            server.read_hs_in_space(&buf, Space::Handshake).unwrap();
+            assert!(!server.is_handshaking() && !client.is_handshaking());
+            assert_eq!(
+                client.negotiated_key_exchange_group().unwrap().name(),
+                NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
+                server.negotiated_key_exchange_group().unwrap().name(),
+                NamedGroup::X25519MLKEM768
+            );
+        }
+    }
+
+    #[test]
+    fn client_certificate_verification_matches_the_peer_id() {
         let storage = TempDir::new().unwrap();
         let db = sled::open(storage.path()).unwrap();
         let known_peers = KnownPeers::new(db.open_tree(b"k1").unwrap());
         let (known_cert, _) = generate_certificate().unwrap();
-        let (_, known_id) = certificate_to_name(known_cert.clone()).unwrap();
+        let (_, known_id) = certificate_to_name(&known_cert).unwrap();
         known_peers
             .add_peer(&AnnounceAddress::new(
                 known_id,
@@ -404,82 +460,5 @@ mod tests {
         assert!(verifier
             .verify_client_cert(&different_cert, &[], rustls::pki_types::UnixTime::now(),)
             .is_err());
-    }
-}
-
-#[derive(Debug)]
-struct SimpleClientCertResolver {
-    cert_chain: Vec<CertificateDer<'static>>,
-    our_signing_key: Arc<OurSigningKey>,
-}
-
-impl SimpleClientCertResolver {
-    fn new(
-        cert_chain: Vec<CertificateDer<'static>>,
-        priv_key_der: PrivateKeyDer<'static>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            cert_chain,
-            our_signing_key: Arc::new(OurSigningKey { priv_key_der }),
-        })
-    }
-}
-
-impl rustls::client::ResolvesClientCert for SimpleClientCertResolver {
-    fn has_certs(&self) -> bool {
-        true
-    }
-
-    fn resolve(
-        &self,
-        _acceptable_issuers: &[&[u8]],
-        _sigschemes: &[rustls::SignatureScheme],
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(Arc::new(rustls::sign::CertifiedKey::new(
-            self.cert_chain.clone(),
-            self.our_signing_key.clone(),
-        )))
-    }
-}
-
-#[derive(Debug)]
-struct OurSigningKey {
-    priv_key_der: PrivateKeyDer<'static>,
-}
-
-impl rustls::sign::SigningKey for OurSigningKey {
-    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
-        if offered.contains(&SignatureScheme::ED25519) {
-            match Ed25519KeyPair::from_pkcs8(self.priv_key_der.secret_der()) {
-                Ok(keypair) => Some(Box::new(OurSigner { keypair })),
-                Err(_) => {
-                    warn!("Cannot create Ed25519KeyPair - bad key given");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    fn algorithm(&self) -> rustls::SignatureAlgorithm {
-        rustls::SignatureAlgorithm::ED25519
-    }
-}
-
-#[derive(Debug)]
-struct OurSigner {
-    keypair: Ed25519KeyPair,
-}
-
-impl rustls::sign::Signer for OurSigner {
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        debug!("Signing client authentication message");
-        let sig = self.keypair.sign(message);
-        Ok(sig.as_ref().to_vec())
-    }
-
-    fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ED25519
     }
 }
